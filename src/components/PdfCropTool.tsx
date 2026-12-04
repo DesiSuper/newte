@@ -1,0 +1,1407 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { pdfjs } from 'react-pdf';
+import 'react-pdf/dist/Page/AnnotationLayer.css';
+import 'react-pdf/dist/Page/TextLayer.css';
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Crop,
+  Download,
+  Eraser,
+  Eye,
+  FileText,
+  Highlighter,
+  Loader2,
+  Lock,
+  Maximize2,
+  MousePointer2,
+  RotateCcw,
+  Scan,
+  Scissors,
+  Sparkles,
+  Type,
+  UploadCloud,
+  X,
+  Zap,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { cropPDF, clampRect, isFullPageRect } from '../utils/pdfCrop';
+import type { CropRectNorm } from '../utils/pdfCrop';
+import { formatBytes } from '../utils/pdfProcessor';
+import confetti from 'canvas-confetti';
+
+pdfjs.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString();
+
+interface PdfCropToolProps {
+  theme: 'dark' | 'light';
+}
+
+type Mode = 'crop' | 'text';
+type DragKind = 'move' | 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'e' | 'w' | 'new' | 'text';
+
+interface TextHit {
+  index: number;
+  str: string;
+  /** Axis-aligned box in CSS pixels relative to the rendered page */
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  /** Baseline origin in PDF user space (used for permanent deletion) */
+  originX: number;
+  originY: number;
+  /** Run size in PDF user space, used for fallback matching */
+  originWidth: number;
+  originHeight: number;
+  /** Top-left corner of the run at scale 1 (multiply by the current render scale) */
+  baseLeft: number;
+  baseTop: number;
+  baseWidth: number;
+  baseHeight: number;
+}
+
+interface PageText {
+  hits: TextHit[];
+  charCount: number;
+}
+
+const FULL: CropRectNorm = { x: 0, y: 0, w: 1, h: 1 };
+
+const RATIO_PRESETS: { id: string; label: string; ratio: number | null }[] = [
+  { id: 'free', label: 'Free', ratio: null },
+  { id: 'original', label: 'Page ratio', ratio: 0 },
+  { id: '1:1', label: '1:1', ratio: 1 },
+  { id: '4:3', label: '4:3', ratio: 4 / 3 },
+  { id: '3:2', label: '3:2', ratio: 3 / 2 },
+  { id: '16:9', label: '16:9', ratio: 16 / 9 },
+  { id: 'a4p', label: 'A4 ↕', ratio: 210 / 297 },
+  { id: 'a4l', label: 'A4 ↔', ratio: 297 / 210 },
+];
+
+const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+
+/** Finds the tightest box around non-white pixels (auto-trim scanned margins). */
+function detectContentBox(canvas: HTMLCanvasElement): CropRectNorm | null {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+  const { width, height } = canvas;
+  let data: Uint8ClampedArray;
+  try {
+    data = ctx.getImageData(0, 0, width, height).data;
+  } catch {
+    return null;
+  }
+  const threshold = 244;
+  const step = Math.max(1, Math.floor(Math.max(width, height) / 900));
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < height; y += step) {
+    for (let x = 0; x < width; x += step) {
+      const i = (y * width + x) * 4;
+      const a = data[i + 3];
+      if (a < 12) continue;
+      const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      if (lum >= threshold) continue;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+
+  if (maxX < 0 || maxY < 0) return null;
+  const pad = Math.round(Math.max(4, Math.min(width, height) * 0.008));
+  const x0 = Math.max(0, minX - pad);
+  const y0 = Math.max(0, minY - pad);
+  const x1 = Math.min(width, maxX + pad);
+  const y1 = Math.min(height, maxY + pad);
+  return clampRect({
+    x: x0 / width,
+    y: y0 / height,
+    w: (x1 - x0) / width,
+    h: (y1 - y0) / height,
+  });
+}
+
+export function PdfCropTool({ theme }: PdfCropToolProps) {
+  const dark = theme === 'dark';
+
+  /* ---------------- state ---------------- */
+  const [file, setFile] = useState<File | null>(null);
+  const [pdf, setPdf] = useState<any>(null);
+  const [numPages, setNumPages] = useState(0);
+  const [pageIndex, setPageIndex] = useState(0);
+  const [zoom, setZoom] = useState(1);
+  const [mode, setMode] = useState<Mode>('crop');
+  const [rects, setRects] = useState<Record<number, CropRectNorm>>({});
+  const [removedText, setRemovedText] = useState<Record<number, number[]>>({});
+  const [textByPage, setTextByPage] = useState<Record<number, PageText>>({});
+  const [hideCroppedText, setHideCroppedText] = useState(true);
+  const [flatten, setFlatten] = useState(false);
+  const [dpi, setDpi] = useState(150);
+  const [loading, setLoading] = useState(false);
+  const [rendering, setRendering] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const [resultInfo, setResultInfo] = useState<{ url: string; name: string; size: number } | null>(null);
+  const [pageSize, setPageSize] = useState({ width: 0, height: 0 });
+  const [renderScale, setRenderScale] = useState(1);
+  const [ratioPreset, setRatioPreset] = useState('free');
+  const [selectionBox, setSelectionBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const miniRef = useRef<HTMLCanvasElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const dragRef = useRef<{
+    kind: DragKind;
+    startX: number;
+    startY: number;
+    origin: CropRectNorm;
+    pageRect: DOMRect;
+  } | null>(null);
+  const resultUrlRef = useRef<string | null>(null);
+
+  const currentRect = rects[pageIndex] ?? FULL;
+
+  const pageHits = textByPage[pageIndex]?.hits ?? [];
+  const selectedIndices = removedText[pageIndex] ?? [];
+
+  const panel = dark ? 'bg-[#0D0F17] border-white/[0.08]' : 'bg-white border-slate-200';
+  const heading = dark ? 'text-white' : 'text-slate-900';
+  const muted = dark ? 'text-slate-400' : 'text-slate-500';
+  const label = `block text-[11px] font-bold uppercase tracking-wider mb-1.5 ${dark ? 'text-slate-400' : 'text-slate-500'}`;
+  const input = `w-full px-3 py-2 rounded-xl text-sm border outline-none transition focus:ring-2 focus:ring-rose-500/40 ${
+    dark
+      ? 'bg-white/[0.04] border-white/[0.1] text-white placeholder-slate-500'
+      : 'bg-white border-slate-200 text-slate-900 placeholder-slate-400'
+  }`;
+
+  /* ---------------- loading ---------------- */
+  const loadFile = useCallback(async (next: File) => {
+    if (!next.name.toLowerCase().endsWith('.pdf') && next.type !== 'application/pdf') {
+      setError('Please choose a PDF file.');
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    setResultInfo((prev) => {
+      if (prev) URL.revokeObjectURL(prev.url);
+      return null;
+    });
+    try {
+      const buffer = await next.arrayBuffer();
+      const doc = await pdfjs.getDocument({ data: new Uint8Array(buffer.slice(0)) }).promise;
+      setFile(next);
+      setPdf(doc);
+      setNumPages(doc.numPages);
+      setPageIndex(0);
+      setRects({});
+      setRemovedText({});
+      setTextByPage({});
+      setRatioPreset('free');
+    } catch (err) {
+      console.error(err);
+      setError(
+        err instanceof Error && /password/i.test(err.message)
+          ? 'This PDF is password protected. Unlock it first, then crop it.'
+          : 'This PDF could not be opened. It may be damaged or password protected.',
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current);
+    };
+  }, []);
+
+  /* ---------------- render current page ---------------- */
+  useEffect(() => {
+    let cancelled = false;
+    if (!pdf) return;
+    (async () => {
+      setRendering(true);
+      try {
+        const page = await pdf.getPage(pageIndex + 1);
+        if (cancelled) return;
+        const base = page.getViewport({ scale: 1 });
+        const targetWidth = Math.min(760, Math.max(320, (stageRef.current?.clientWidth ?? 620) - 24));
+        const fitScale = targetWidth / base.width;
+        const scale = Math.max(0.35, Math.min(3, fitScale * zoom));
+
+        const viewport = page.getViewport({ scale });
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        canvas.width = Math.round(viewport.width * dpr);
+        canvas.height = Math.round(viewport.height * dpr);
+        canvas.style.width = `${Math.round(viewport.width)}px`;
+        canvas.style.height = `${Math.round(viewport.height)}px`;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, viewport.width, viewport.height);
+        await page.render({ canvasContext: ctx, viewport, canvas } as any).promise;
+        if (cancelled) return;
+
+        setPageSize({ width: viewport.width, height: viewport.height });
+        setRenderScale(scale);
+
+        if (!textByPage[pageIndex]) {
+          const textContent = await page.getTextContent();
+          if (cancelled) return;
+          const hits: TextHit[] = [];
+          let charCount = 0;
+          for (let i = 0; i < textContent.items.length; i++) {
+            const item = textContent.items[i] as any;
+            if (typeof item.str !== 'string' || !item.str.trim()) continue;
+            const tx = pdfjs.Util.transform(viewport.transform, item.transform);
+            const fontHeight = Math.hypot(tx[2], tx[3]) || item.height || 10;
+            const runWidth = (item.width || 0) * viewport.scale;
+            const corners: [number, number][] = [
+              [0, -0.28 * fontHeight],
+              [runWidth, -0.28 * fontHeight],
+              [0, 0.82 * fontHeight],
+              [runWidth, 0.82 * fontHeight],
+            ].map(([x, y]) => [tx[0] * x + tx[2] * y + tx[4], tx[1] * x + tx[3] * y + tx[5]]);
+            const xs = corners.map((c) => c[0]);
+            const ys = corners.map((c) => c[1]);
+            const left = Math.min(...xs);
+            const top = Math.min(...ys);
+            const width = Math.max(2, Math.max(...xs) - left);
+            const height = Math.max(2, Math.max(...ys) - top);
+            hits.push({
+              index: i,
+              str: item.str,
+              left,
+              top,
+              width,
+              height,
+              baseLeft: left / scale,
+              baseTop: top / scale,
+              baseWidth: width / scale,
+              baseHeight: height / scale,
+              originX: item.transform[4],
+              originY: item.transform[5],
+              originWidth: Math.abs(item.width || 0),
+              originHeight: Math.hypot(item.transform[2], item.transform[3]) || item.height || 10,
+            });
+            charCount += item.str.length;
+          }
+          setTextByPage((prev) => ({ ...prev, [pageIndex]: { hits, charCount } }));
+        }
+      } catch (err) {
+        console.error('render error', err);
+        if (!cancelled) setError('This page could not be rendered, but you can still crop the document.');
+      } finally {
+        if (!cancelled) setRendering(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pdf, pageIndex, zoom]);
+
+  /* ---------------- crop rect helpers ---------------- */
+  const dismissResult = () => {
+    setResultInfo((prev) => {
+      if (prev) URL.revokeObjectURL(prev.url);
+      return null;
+    });
+  };
+
+  const setRectForCurrent = (next: CropRectNorm, opts?: { silentRatio?: boolean }) => {
+    const clamped = clampRect(next);
+    if (resultInfo) dismissResult();
+    setRects((prev) => ({ ...prev, [pageIndex]: clamped }));
+    if (!opts?.silentRatio) setRatioPreset('free');
+  };
+
+  /** Copies this page's crop box onto every page that has no box yet. */
+  const applyEverywhere = () => {
+    setRects((prev) => {
+      const updated: Record<number, CropRectNorm> = { ...prev };
+      for (let i = 0; i < numPages; i++) {
+        if (!prev[i]) updated[i] = currentRect;
+      }
+      return updated;
+    });
+  };
+  const clearAllCrops = () => {
+    setRects({});
+    setRatioPreset('free');
+  };
+
+  const applyRatio = (ratio: number | null) => {
+    if (!ratio) return;
+    if (ratio === 0) {
+      // keep every page's natural proportions
+      setRectForCurrent(FULL, { silentRatio: true });
+      return;
+    }
+    // rect w/h normalized; page pixel aspect = pageSize.width / pageSize.height
+    const pageAspectPx = pageSize.width && pageSize.height ? pageSize.width / pageSize.height : 1;
+    const targetWOverH = ratio / pageAspectPx;
+    let w = 1;
+    let h = w / targetWOverH;
+    if (h > 1) {
+      h = 1;
+      w = h * targetWOverH;
+    }
+    setRectForCurrent({ x: (1 - w) / 2, y: (1 - h) / 2, w, h }, { silentRatio: true });
+  };
+
+  const autoDetect = () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const box = detectContentBox(canvas);
+    if (!box) {
+      setError('No visible content found on this page — nothing to trim.');
+      return;
+    }
+    setError(null);
+    setRectForCurrent(box);
+  };
+
+  /* ---------------- pointer interactions ---------------- */
+  const startDrag = (e: React.PointerEvent, kind: DragKind) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const pageRect = (stageRef.current?.getBoundingClientRect() ?? new DOMRect(0, 0, 1, 1));
+    (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+    dragRef.current = {
+      kind,
+      startX: e.clientX,
+      startY: e.clientY,
+      origin: currentRect,
+      pageRect,
+    };
+    if (kind === 'new') {
+      const nx = clamp01((e.clientX - pageRect.left) / pageRect.width);
+      const ny = clamp01((e.clientY - pageRect.top) / pageRect.height);
+      setSelectionBox({ x: nx, y: ny, w: 0, h: 0 });
+    }
+    if (kind === 'text') {
+      const nx = clamp01((e.clientX - pageRect.left) / pageRect.width);
+      const ny = clamp01((e.clientY - pageRect.top) / pageRect.height);
+      setSelectionBox({ x: nx, y: ny, w: 0, h: 0 });
+    }
+  };
+
+  const onPointerMove = (e: React.PointerEvent) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const dx = (e.clientX - drag.startX) / drag.pageRect.width;
+    const dy = (e.clientY - drag.startY) / drag.pageRect.height;
+
+    if (drag.kind === 'text' || drag.kind === 'new') {
+      const nx = clamp01((e.clientX - drag.pageRect.left) / drag.pageRect.width);
+      const ny = clamp01((e.clientY - drag.pageRect.top) / drag.pageRect.height);
+      const sx = (drag.startX - drag.pageRect.left) / drag.pageRect.width;
+      const sy = (drag.startY - drag.pageRect.top) / drag.pageRect.height;
+      setSelectionBox({
+        x: Math.min(nx, sx),
+        y: Math.min(ny, sy),
+        w: Math.abs(nx - sx),
+        h: Math.abs(ny - sy),
+      });
+      return;
+    }
+
+    const o = drag.origin;
+    let next: CropRectNorm = { ...o };
+    const minSize = 0.02;
+
+    if (drag.kind === 'move') {
+      next = {
+        ...o,
+        x: Math.min(1 - o.w, Math.max(0, o.x + dx)),
+        y: Math.min(1 - o.h, Math.max(0, o.y + dy)),
+      };
+    } else {
+      let { x, y, w, h } = o;
+      if (drag.kind.includes('w')) {
+        const nx = Math.min(o.x + o.w - minSize, Math.max(0, o.x + dx));
+        w = o.x + o.w - nx;
+        x = nx;
+      }
+      if (drag.kind.includes('e')) {
+        w = Math.min(1 - o.x, Math.max(minSize, o.w + dx));
+      }
+      if (drag.kind.includes('n')) {
+        const ny = Math.min(o.y + o.h - minSize, Math.max(0, o.y + dy));
+        h = o.y + o.h - ny;
+        y = ny;
+      }
+      if (drag.kind.includes('s')) {
+        h = Math.min(1 - o.y, Math.max(minSize, o.h + dy));
+      }
+      next = { x, y, w, h };
+    }
+    setRectForCurrent(clampRect(next));
+  };
+
+  const endDrag = () => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const box = selectionBox;
+    if (box && (drag.kind === 'new' || drag.kind === 'text')) {
+      if (box.w > 0.01 && box.h > 0.01) {
+        if (drag.kind === 'new') {
+          setRectForCurrent(clampRect({ x: box.x, y: box.y, w: box.w, h: box.h }));
+        } else {
+          selectTextInBox(box);
+        }
+      }
+    }
+    setSelectionBox(null);
+    dragRef.current = null;
+  };
+
+  const selectTextInBox = (box: { x: number; y: number; w: number; h: number }) => {
+    const px0 = box.x * pageSize.width;
+    const py0 = box.y * pageSize.height;
+    const px1 = px0 + box.w * pageSize.width;
+    const py1 = py0 + box.h * pageSize.height;
+    const hits = pageHits.filter((hit) => {
+      const l = hit.baseLeft * renderScale;
+      const t = hit.baseTop * renderScale;
+      const r = l + hit.baseWidth * renderScale;
+      const b = t + hit.baseHeight * renderScale;
+      return l < px1 && r > px0 && t < py1 && b > py0;
+    });
+    if (!hits.length) return;
+    setRemovedText((prev) => {
+      const current = new Set(prev[pageIndex] ?? []);
+      hits.forEach((h) => current.add(h.index));
+      return { ...prev, [pageIndex]: Array.from(current).sort((a, b) => a - b) };
+    });
+  };
+
+  const toggleTextHit = (index: number) => {
+    if (resultInfo) dismissResult();
+    setRemovedText((prev) => {
+      const current = new Set(prev[pageIndex] ?? []);
+      if (current.has(index)) current.delete(index);
+      else current.add(index);
+      return { ...prev, [pageIndex]: Array.from(current).sort((a, b) => a - b) };
+    });
+  };
+
+  const clearTextSelection = (allPages = false) => {
+    setRemovedText((prev) => {
+      if (allPages) return {};
+      const next = { ...prev };
+      delete next[pageIndex];
+      return next;
+    });
+  };
+
+  /* ---------------- export ---------------- */
+  const totalSelectedText = useMemo(
+    () => Object.values(removedText).reduce((acc, list) => acc + list.length, 0),
+    [removedText],
+  );
+
+  const croppedPageCount = useMemo(() => {
+    let count = 0;
+    for (let i = 0; i < numPages; i++) {
+      const rect = rects[i] ?? FULL;
+      if (!isFullPageRect(rect) || (removedText[i]?.length ?? 0) > 0) count++;
+    }
+    return count;
+  }, [rects, removedText, numPages]);
+
+  const runCrop = async () => {
+    if (!file || !pdf) return;
+    if (croppedPageCount === 0) {
+      setError('Drag on the page to choose an area first.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const plans = Array.from({ length: numPages }, (_, i) => i)
+        .map((i) => {
+          const rect = rects[i] ?? FULL;
+          const pageText = textByPage[i];
+          const selected = removedText[i] ?? [];
+          const isCropped = !isFullPageRect(rect);
+          if (!isCropped && selected.length === 0) return null;
+          const origins = pageText
+            ? selected
+                .map((index) => pageText.hits.find((hit) => hit.index === index))
+                .filter(Boolean)
+                .map((hit) => ({ x: hit!.originX, y: hit!.originY }))
+            : [];
+          return {
+            pageIndex: i,
+            rect,
+            removeTextOrigins: origins,
+            removeTextRects: pageText
+              ? selected
+                  .map((index) => pageText.hits.find((hit) => hit.index === index))
+                  .filter(Boolean)
+                  .map((hit) => {
+                    const x0 = hit!.originX;
+                    const y0 = hit!.originY - hit!.originHeight * 0.35;
+                    return {
+                      x0: x0 - 1,
+                      y0,
+                      x1: x0 + Math.max(hit!.originWidth, 2) + 1,
+                      y1: y0 + hit!.originHeight * 1.3,
+                    };
+                  })
+              : [],
+          };
+        })
+        .filter(Boolean) as {
+        pageIndex: number;
+        rect: CropRectNorm;
+        removeTextOrigins: { x: number; y: number }[];
+        removeTextRects: { x0: number; y0: number; x1: number; y1: number }[];
+      }[];
+
+      const result = await cropPDF(file, plans, { flatten, dpi, wipeCroppedText: hideCroppedText });
+      const blob = new Blob([result.bytes as unknown as BlobPart], { type: 'application/pdf' });
+      if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current);
+      const url = URL.createObjectURL(blob);
+      resultUrlRef.current = url;
+      const base = file.name.replace(/\.[^/.]+$/, '');
+      setResultInfo({ url, name: `${base}_cropped.pdf`, size: blob.size });
+      confetti({ particleCount: 90, spread: 70, origin: { y: 0.65 } });
+    } catch (err) {
+      console.error(err);
+      setError(err instanceof Error ? err.message : 'Cropping failed. Please try another PDF.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const download = () => {
+    if (!resultInfo) return;
+    const a = document.createElement('a');
+    a.href = resultInfo.url;
+    a.download = resultInfo.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
+  const resetPage = () => {
+    setRectForCurrent(FULL, { silentRatio: true });
+    setRatioPreset('free');
+    clearTextSelection();
+  };
+
+  const rectPx = {
+    left: currentRect.x * pageSize.width,
+    top: currentRect.y * pageSize.height,
+    width: currentRect.w * pageSize.width,
+    height: currentRect.h * pageSize.height,
+  };
+
+  const handleSelections = useMemo(() => {
+    const size = 11;
+    const half = size / 2;
+    return [
+      { kind: 'nw' as const, left: rectPx.left - half, top: rectPx.top - half, cursor: 'nwse-resize' },
+      { kind: 'n' as const, left: rectPx.left + rectPx.width / 2 - half, top: rectPx.top - half, cursor: 'ns-resize' },
+      { kind: 'ne' as const, left: rectPx.left + rectPx.width - half, top: rectPx.top - half, cursor: 'nesw-resize' },
+      { kind: 'e' as const, left: rectPx.left + rectPx.width - half, top: rectPx.top + rectPx.height / 2 - half, cursor: 'ew-resize' },
+      { kind: 'se' as const, left: rectPx.left + rectPx.width - half, top: rectPx.top + rectPx.height - half, cursor: 'nwse-resize' },
+      { kind: 's' as const, left: rectPx.left + rectPx.width / 2 - half, top: rectPx.top + rectPx.height - half, cursor: 'ns-resize' },
+      { kind: 'sw' as const, left: rectPx.left - half, top: rectPx.top + rectPx.height - half, cursor: 'nesw-resize' },
+      { kind: 'w' as const, left: rectPx.left - half, top: rectPx.top + rectPx.height / 2 - half, cursor: 'ew-resize' },
+    ];
+  }, [rectPx.left, rectPx.top, rectPx.width, rectPx.height]);
+
+  /* ---------------- live cropped preview ---------------- */
+  useEffect(() => {
+    const src = canvasRef.current;
+    const mini = miniRef.current;
+    if (!src || !mini || !src.width || !pageSize.width) return;
+
+    const dpr = src.width / pageSize.width;
+    const sx = currentRect.x * src.width;
+    const sy = currentRect.y * src.height;
+    const sw = Math.max(1, currentRect.w * src.width);
+    const sh = Math.max(1, currentRect.h * src.height);
+    const targetW = 200;
+    const targetH = Math.max(40, Math.min(300, targetW * (sh / sw)));
+
+    mini.width = Math.round(targetW * dpr);
+    mini.height = Math.round(targetH * dpr);
+    const ctx = mini.getContext('2d');
+    if (!ctx) return;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, mini.width, mini.height);
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(src, sx, sy, sw, sh, 0, 0, mini.width, mini.height);
+
+    // paint the text runs that are going to be deleted
+    const selected = removedText[pageIndex] ?? [];
+    if (selected.length) {
+      const kx = mini.width / sw;
+      const ky = mini.height / sh;
+      ctx.fillStyle = '#ffffff';
+      for (const index of selected) {
+        const hit = pageHits.find((h) => h.index === index);
+        if (!hit) continue;
+        const l = (hit.baseLeft * renderScale - currentRect.x * pageSize.width) * kx;
+        const t = (hit.baseTop * renderScale - currentRect.y * pageSize.height) * ky;
+        const w = hit.baseWidth * renderScale * kx;
+        const h = hit.baseHeight * renderScale * ky;
+        ctx.fillRect(l - 1, t - 1, w + 2, h + 2);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentRect, pageSize, pageIndex, renderScale, removedText, rendering]);
+
+  /* ---------------- render ---------------- */
+  return (
+    <div
+      className="grid lg:grid-cols-[352px_1fr] gap-5 animate-fade-in"
+      onPointerMove={onPointerMove}
+      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
+    >
+      {/* ================= SETTINGS ================= */}
+      <div className={`rounded-2xl border p-5 space-y-5 lg:max-h-[80vh] lg:overflow-y-auto ${panel}`}>
+        <div>
+          <p className="text-[11px] font-bold tracking-[0.18em] text-rose-500">DOCUFLOW CROP STUDIO</p>
+          <h3 className={`font-display text-2xl font-bold ${heading}`}>Crop PDF</h3>
+          <p className={`text-sm ${muted}`}>
+            Trim any area, then permanently erase the text inside it — no hidden leftovers.
+          </p>
+        </div>
+
+        {/* Mode switch */}
+        <div className={`flex gap-1 p-1 rounded-xl ${dark ? 'bg-white/[0.04]' : 'bg-slate-100'}`}>
+          {[
+            { id: 'crop' as Mode, label: 'Crop area', icon: Crop },
+            { id: 'text' as Mode, label: 'Pick text', icon: MousePointer2 },
+          ].map(({ id, label: text, icon: Icon }) => (
+            <button
+              key={id}
+              onClick={() => setMode(id)}
+              className={`flex-1 py-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition ${
+                mode === id
+                  ? dark
+                    ? 'bg-rose-500/20 text-rose-300 shadow'
+                    : 'bg-white text-rose-600 shadow'
+                  : dark
+                  ? 'text-slate-400 hover:text-slate-200'
+                  : 'text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {text}
+            </button>
+          ))}
+        </div>
+
+        {/* Crop geometry */}
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <span className={label}>Crop rectangle</span>
+            <span className={`text-[11px] font-mono ${muted}`}>
+              {Math.round(currentRect.w * 100)}% × {Math.round(currentRect.h * 100)}%
+            </span>
+          </div>
+          <div className="grid grid-cols-4 gap-2">
+            {[
+              { key: 'x' as const, name: 'X %' },
+              { key: 'y' as const, name: 'Y %' },
+              { key: 'w' as const, name: 'W %' },
+              { key: 'h' as const, name: 'H %' },
+            ].map(({ key, name }) => (
+              <div key={key}>
+                <span className={`text-[10px] font-mono ${muted}`}>{name}</span>
+                <input
+                  className={`${input} !px-2 text-xs`}
+                  inputMode="decimal"
+                  value={Math.round(currentRect[key] * 1000) / 10}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value.replace(/[^0-9.]/g, ''));
+                    if (!Number.isFinite(v)) return;
+                    setRectForCurrent({ ...currentRect, [key]: clamp01(v / 100) });
+                  }}
+                />
+              </div>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {RATIO_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                onClick={() => {
+                  setRatioPreset(preset.id);
+                  applyRatio(preset.ratio);
+                }}
+                className={`px-2 py-1 rounded-lg text-[11px] font-bold border transition ${
+                  ratioPreset === preset.id
+                    ? 'bg-rose-600 text-white border-rose-600'
+                    : dark
+                    ? 'border-white/[0.1] text-slate-300 hover:bg-white/[0.06]'
+                    : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              onClick={autoDetect}
+              disabled={!pdf}
+              className={`py-2 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 border transition disabled:opacity-40 ${
+                dark
+                  ? 'border-white/[0.1] text-slate-200 hover:bg-white/[0.06]'
+                  : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Scan className="w-3.5 h-3.5 text-rose-500" /> Auto-trim white
+            </button>
+            <button
+              onClick={() => setRectForCurrent(FULL, { silentRatio: true })}
+              className={`py-2 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 border transition ${
+                dark
+                  ? 'border-white/[0.1] text-slate-200 hover:bg-white/[0.06]'
+                  : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Maximize2 className="w-3.5 h-3.5 text-slate-400" /> Whole page
+            </button>
+          </div>
+
+          {numPages > 1 && (
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                onClick={applyEverywhere}
+                className={`py-2 rounded-xl text-[11px] font-bold border transition ${
+                  dark
+                    ? 'border-white/[0.1] text-slate-200 hover:bg-white/[0.06]'
+                    : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                Copy to all {numPages} pages
+              </button>
+              <button
+                onClick={clearAllCrops}
+                className={`py-2 rounded-xl text-[11px] font-bold border transition ${
+                  dark
+                    ? 'border-white/[0.1] text-slate-200 hover:bg-white/[0.06]'
+                    : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                Reset every page
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className={`h-px ${dark ? 'bg-white/[0.08]' : 'bg-slate-200'}`} />
+
+        {/* Text removal */}
+        <div className="space-y-3">
+          <h4 className={`font-display text-lg font-bold flex items-center gap-2 ${heading}`}>
+            <Eraser className="w-4 h-4 text-rose-500" /> Remove text
+          </h4>
+          <p className={`text-[11px] leading-relaxed ${muted}`}>
+            A normal crop only clips the page — the trimmed text stays buried in the file. Here the cut-away text is
+            deleted from the PDF itself. Switch to{' '}
+            <strong className={dark ? 'text-slate-200' : 'text-slate-700'}>Pick text</strong> to tap or drag over any
+            other line, stamp or signature you want removed.
+          </p>
+
+          <label className={`flex items-start gap-2 text-xs cursor-pointer ${heading}`}>
+            <input
+              type="checkbox"
+              checked={hideCroppedText}
+              onChange={(e) => setHideCroppedText(e.target.checked)}
+              className="w-4 h-4 mt-0.5 accent-rose-600"
+            />
+            <span>
+              Erase the text that gets cropped away
+              <span className={`block text-[10px] ${muted}`}>
+                Nothing trimmed off stays selectable, searchable or copyable in the output.
+              </span>
+            </span>
+          </label>
+
+          <div
+            className={`rounded-xl border p-3 space-y-2 ${
+              dark ? 'bg-white/[0.03] border-white/[0.08]' : 'bg-rose-50/50 border-rose-100'
+            }`}
+          >
+            <div className="flex items-center justify-between text-[11px] font-mono">
+              <span className={muted}>Selected on this page</span>
+              <span className="text-rose-500 font-bold">{selectedIndices.length} runs</span>
+            </div>
+            <div className="flex items-center justify-between text-[11px] font-mono">
+              <span className={muted}>Selected in document</span>
+              <span className={`font-bold ${heading}`}>{totalSelectedText} runs</span>
+            </div>
+            <div className="flex gap-2 pt-1">
+              <button
+                onClick={() => clearTextSelection(false)}
+                disabled={!selectedIndices.length}
+                className={`flex-1 py-1.5 rounded-lg text-[11px] font-bold border transition disabled:opacity-40 ${
+                  dark ? 'border-white/[0.1] text-slate-200' : 'border-slate-200 text-slate-700 bg-white'
+                }`}
+              >
+                Clear page
+              </button>
+              <button
+                onClick={() => clearTextSelection(true)}
+                disabled={!totalSelectedText}
+                className={`flex-1 py-1.5 rounded-lg text-[11px] font-bold border transition disabled:opacity-40 ${
+                  dark ? 'border-white/[0.1] text-slate-200' : 'border-slate-200 text-slate-700 bg-white'
+                }`}
+              >
+                Clear all
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className={`h-px ${dark ? 'bg-white/[0.08]' : 'bg-slate-200'}`} />
+
+        {/* Output */}
+        <div className="space-y-3">
+          <h4 className={`font-display text-lg font-bold ${heading}`}>Output</h4>
+          <label className={`flex items-start gap-2 text-xs cursor-pointer ${heading}`}>
+            <input
+              type="checkbox"
+              checked={flatten}
+              onChange={(e) => setFlatten(e.target.checked)}
+              className="w-4 h-4 mt-0.5 accent-rose-600"
+            />
+            <span>
+              Flatten to images (maximum privacy)
+              <span className={`block text-[10px] ${muted}`}>
+                Every page becomes a picture: no text layer, no metadata, nothing recoverable.
+              </span>
+            </span>
+          </label>
+          {flatten && (
+            <div>
+              <div className="flex items-center justify-between">
+                <span className={label}>Render quality</span>
+                <span className="text-xs font-bold text-rose-500">{dpi} DPI</span>
+              </div>
+              <input
+                type="range"
+                min={96}
+                max={300}
+                step={6}
+                value={dpi}
+                onChange={(e) => setDpi(parseInt(e.target.value, 10))}
+                className="w-full accent-rose-600"
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Result / export */}
+        <div className="sticky bottom-0 pt-2">
+          {resultInfo ? (
+            <div className="space-y-2">
+              <div
+                className={`flex items-center justify-between text-[11px] font-mono px-3 py-2 rounded-xl border ${
+                  dark ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                }`}
+              >
+                <span className="truncate max-w-[180px]">{resultInfo.name}</span>
+                <span>{formatBytes(resultInfo.size)}</span>
+              </div>
+              <button
+                onClick={download}
+                className="w-full py-3.5 rounded-xl font-bold text-white flex items-center justify-center gap-2 bg-gradient-to-r from-emerald-600 to-teal-500 shadow-lg shadow-emerald-900/30 hover:brightness-110 transition"
+              >
+                <Download className="w-4 h-4" /> Download cropped PDF
+              </button>
+              <button
+                onClick={dismissResult}
+                className={`w-full py-2 rounded-xl text-[11px] font-bold border ${dark ? 'border-white/[0.1] text-slate-300' : 'border-slate-200 text-slate-600'}`}
+              >
+                Keep editing
+              </button>
+            </div>
+          ) : (
+            <button
+              onClick={runCrop}
+              disabled={!pdf || busy || loading || croppedPageCount === 0}
+              className="w-full py-3.5 rounded-xl font-bold text-white flex items-center justify-center gap-2 bg-gradient-to-r from-rose-600 via-rose-500 to-amber-500 shadow-lg shadow-rose-900/40 hover:brightness-110 transition disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Scissors className="w-4 h-4" />}
+              {busy ? 'Cropping…' : `Crop ${croppedPageCount || ''} ${croppedPageCount === 1 ? 'page' : 'pages'}`}
+            </button>
+          )}
+          <p className={`text-center text-[10px] mt-2 ${muted}`}>
+            Runs locally in your browser · nothing is uploaded
+          </p>
+        </div>
+      </div>
+
+      {/* ================= WORKSPACE ================= */}
+      <div className="space-y-4 min-w-0">
+        {error && (
+          <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl text-sm bg-red-500/10 border border-red-500/30 text-red-400">
+            <span className="flex items-center gap-2">
+              <X className="w-4 h-4" /> {error}
+            </span>
+            <button onClick={() => setError(null)} aria-label="Dismiss">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {!file ? (
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOver(true);
+            }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragOver(false);
+              const dropped = e.dataTransfer.files?.[0];
+              if (dropped) loadFile(dropped);
+            }}
+            className={`rounded-2xl border-2 border-dashed min-h-[460px] flex flex-col items-center justify-center text-center p-8 transition ${
+              dragOver
+                ? 'border-rose-500 bg-rose-500/10'
+                : dark
+                ? 'border-white/[0.14] bg-white/[0.02]'
+                : 'border-slate-300 bg-slate-50'
+            }`}
+          >
+            <div className="w-24 h-24 rounded-3xl bg-gradient-to-br from-rose-500 to-amber-500 flex items-center justify-center shadow-xl mb-5">
+              <Crop className="w-11 h-11 text-white" />
+            </div>
+            <h3 className={`font-display text-2xl font-bold ${heading}`}>Crop PDF with text clean-up</h3>
+            <p className={`mt-1 mb-6 max-w-md text-sm ${muted}`}>
+              Draw a crop box on any page and the text you cut away is erased from the file — not just hidden. Switch to
+              Pick text to delete any other line, word or signature you point at.
+            </p>
+            <button
+              onClick={() => fileRef.current?.click()}
+              disabled={loading}
+              className="px-8 py-3.5 rounded-xl font-bold text-white bg-gradient-to-r from-rose-600 to-amber-500 shadow-lg shadow-rose-900/30 hover:brightness-110 transition flex items-center gap-2"
+            >
+              {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <UploadCloud className="w-4 h-4" />}
+              {loading ? 'Opening…' : 'Select PDF'}
+            </button>
+            <p className={`mt-4 text-sm ${muted}`}>or drop the file here</p>
+            <div className="flex flex-wrap justify-center gap-2 mt-5">
+              {[
+                { icon: Lock, text: 'No upload' },
+                { icon: Zap, text: 'Vector-preserving' },
+                { icon: Eraser, text: 'Text really deleted' },
+              ].map(({ icon: Icon, text }) => (
+                <span
+                  key={text}
+                  className={`px-3 py-1.5 rounded-full text-xs font-semibold border flex items-center gap-1.5 ${
+                    dark ? 'border-white/[0.1] text-slate-300' : 'border-slate-200 text-slate-600 bg-white'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" /> {text}
+                </span>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* Toolbar */}
+            <div className={`rounded-2xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 ${panel}`}>
+              <div className="flex items-center gap-2 min-w-0">
+                <FileText className="w-4 h-4 text-rose-500 shrink-0" />
+                <span className={`text-xs font-semibold truncate max-w-[220px] ${heading}`}>{file.name}</span>
+                <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${dark ? 'bg-white/[0.06] text-slate-400' : 'bg-slate-100 text-slate-600'}`}>
+                  {numPages} {numPages === 1 ? 'page' : 'pages'} · {formatBytes(file.size)}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setPageIndex((p) => Math.max(0, p - 1))}
+                  disabled={pageIndex === 0}
+                  className="p-1.5 rounded-lg disabled:opacity-30 glass-card-interactive"
+                  title="Previous page"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <span className={`font-mono text-xs tabular-nums ${muted}`}>
+                  <strong className={heading}>{pageIndex + 1}</strong> / {numPages}
+                </span>
+                <button
+                  onClick={() => setPageIndex((p) => Math.min(numPages - 1, p + 1))}
+                  disabled={pageIndex >= numPages - 1}
+                  className="p-1.5 rounded-lg disabled:opacity-30 glass-card-interactive"
+                  title="Next page"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+                <div className={`flex items-center rounded-xl border px-1 ${dark ? 'border-white/[0.08]' : 'border-slate-200'}`}>
+                  <button
+                    onClick={() => setZoom((z) => Math.max(0.5, Math.round((z - 0.2) * 10) / 10))}
+                    className="p-1.5 text-slate-400 hover:text-white"
+                    title="Zoom out"
+                  >
+                    <ZoomOut className="w-3.5 h-3.5" />
+                  </button>
+                  <span className={`px-1 text-[11px] font-mono ${muted}`}>{Math.round(zoom * 100)}%</span>
+                  <button
+                    onClick={() => setZoom((z) => Math.min(2.4, Math.round((z + 0.2) * 10) / 10))}
+                    className="p-1.5 text-slate-400 hover:text-white"
+                    title="Zoom in"
+                  >
+                    <ZoomIn className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <button
+                  onClick={resetPage}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border flex items-center gap-1 ${
+                    dark ? 'border-white/[0.1] text-slate-300' : 'border-slate-200 text-slate-600 bg-white'
+                  }`}
+                  title="Reset this page"
+                >
+                  <RotateCcw className="w-3 h-3" /> Reset
+                </button>
+              </div>
+            </div>
+
+            <div className="grid xl:grid-cols-[1fr_248px] gap-4 items-start">
+              {/* Stage */}
+              <div className={`rounded-2xl border p-4 ${panel}`}>
+                <div className={`flex items-center justify-between mb-3 text-[11px] font-mono ${muted}`}>
+                  <span className="flex items-center gap-1.5">
+                    {mode === 'crop' ? (
+                      <>
+                        <Crop className="w-3.5 h-3.5 text-rose-500" /> Drag the box or its handles
+                      </>
+                    ) : (
+                      <>
+                        <MousePointer2 className="w-3.5 h-3.5 text-rose-500" /> Tap words or drag across lines to delete
+                      </>
+                    )}
+                  </span>
+                  <span>
+                    {pageHits.length} text runs on page
+                    {selectedIndices.length > 0 && (
+                      <span className="text-rose-500 font-bold"> · {selectedIndices.length} marked</span>
+                    )}
+                  </span>
+                </div>
+
+                <div
+                  className={`relative mx-auto w-fit max-w-full rounded-lg overflow-hidden ${dark ? 'bg-black/40' : 'bg-slate-100'}`}
+                  style={{ touchAction: 'none' }}
+                >
+                  <div ref={stageRef} className="relative select-none" style={{ width: pageSize.width || 1 }}>
+                    <canvas ref={canvasRef} className="block rounded" />
+                    {rendering && (
+                      <div className={`absolute inset-0 flex items-center justify-center backdrop-blur-[1px] ${dark ? 'bg-black/40' : 'bg-white/50'}`}>
+                        <Loader2 className="w-6 h-6 text-rose-500 animate-spin" />
+                      </div>
+                    )}
+
+                    {/* crop overlay */}
+                    {mode === 'crop' && pageSize.width > 0 && (
+                      <>
+                        <div
+                          className="absolute inset-0"
+                          onPointerDown={(e) => {
+                            if (e.target !== e.currentTarget) return;
+                            startDrag(e, 'new');
+                          }}
+                          style={{ cursor: 'crosshair' }}
+                        />
+                        <div className="absolute inset-0 pointer-events-none">
+                          <div
+                            className="absolute bg-black/45"
+                            style={{ left: 0, top: 0, right: 0, height: rectPx.top }}
+                          />
+                          <div
+                            className="absolute bg-black/45"
+                            style={{ left: 0, bottom: 0, right: 0, height: Math.max(0, pageSize.height - rectPx.top - rectPx.height) }}
+                          />
+                          <div
+                            className="absolute bg-black/45"
+                            style={{ left: 0, top: rectPx.top, width: rectPx.left, height: rectPx.height }}
+                          />
+                          <div
+                            className="absolute bg-black/45"
+                            style={{
+                              left: rectPx.left + rectPx.width,
+                              top: rectPx.top,
+                              right: 0,
+                              height: rectPx.height,
+                            }}
+                          />
+                        </div>
+                        <div
+                          className="absolute border-2 border-rose-500 cursor-move"
+                          style={{
+                            left: rectPx.left,
+                            top: rectPx.top,
+                            width: rectPx.width,
+                            height: rectPx.height,
+                            boxShadow: '0 0 0 1px rgba(0,0,0,.35)',
+                          }}
+                          onPointerDown={(e) =>
+                            startDrag(e, isFullPageRect(currentRect) ? 'new' : 'move')
+                          }
+                        >
+                          <div className="absolute inset-0 opacity-70"
+                            style={{
+                              backgroundImage:
+                                'repeating-linear-gradient(90deg, rgba(244,63,94,.35) 0 8px, transparent 8px 16px), repeating-linear-gradient(0deg, rgba(244,63,94,.35) 0 8px, transparent 8px 16px)',
+                              backgroundSize: '100% 1px, 1px 100%',
+                              backgroundPosition: '0 33.33%, 33.33% 0',
+                              backgroundRepeat: 'no-repeat',
+                            }}
+                          />
+                          <span className="absolute -top-6 left-0 text-[10px] font-mono font-bold text-white bg-rose-600 px-1.5 py-0.5 rounded whitespace-nowrap">
+                            {Math.round(currentRect.w * 100)}% × {Math.round(currentRect.h * 100)}%
+                          </span>
+                        </div>
+                        {handleSelections.map((h) => (
+                          <div
+                            key={h.kind}
+                            onPointerDown={(e) => startDrag(e, h.kind)}
+                            style={{
+                              left: h.left,
+                              top: h.top,
+                              cursor: h.cursor,
+                            }}
+                            className="absolute w-[11px] h-[11px] bg-white border-2 border-rose-500 rounded-[3px] shadow"
+                          />
+                        ))}
+                      </>
+                    )}
+
+                    {/* text picking overlay */}
+                    {mode === 'text' && pageSize.width > 0 && (
+                      <>
+                        <div
+                          className="absolute inset-0"
+                          onPointerDown={(e) => {
+                            if (e.target !== e.currentTarget) return;
+                            startDrag(e, 'text');
+                          }}
+                          style={{ cursor: 'text' }}
+                        />
+                        {pageHits.map((hit) => {
+                          const isSelected = selectedIndices.includes(hit.index);
+                          return (
+                            <button
+                              key={hit.index}
+                              onPointerDown={(e) => {
+                                e.stopPropagation();
+                                toggleTextHit(hit.index);
+                              }}
+                              title={isSelected ? 'Restore this text' : 'Delete this text'}
+                              className={`absolute transition-colors ${
+                                isSelected
+                                  ? 'bg-rose-500/35 ring-1 ring-rose-500'
+                                  : 'hover:bg-amber-400/25 ring-1 ring-transparent hover:ring-amber-400/60'
+                              }`}
+                              style={{
+                                left: hit.baseLeft * renderScale,
+                                top: hit.baseTop * renderScale,
+                                width: hit.baseWidth * renderScale,
+                                height: hit.baseHeight * renderScale,
+                                lineHeight: 0,
+                              }}
+                            >
+                              {isSelected && (
+                                <span
+                                  className="absolute left-0 right-0 top-1/2 h-[1.5px] bg-rose-600"
+                                  aria-hidden
+                                />
+                              )}
+                            </button>
+                          );
+                        })}
+                        {/* remember the chosen crop area as a helper boundary */}
+                        {!isFullPageRect(currentRect) && (
+                          <div
+                            className="absolute border border-dashed border-sky-400/80 pointer-events-none"
+                            style={{
+                              left: rectPx.left,
+                              top: rectPx.top,
+                              width: rectPx.width,
+                              height: rectPx.height,
+                            }}
+                          >
+                            <span className="absolute -top-5 left-0 text-[9px] font-mono font-bold text-sky-200 bg-sky-600/90 px-1 py-0.5 rounded whitespace-nowrap">
+                              crop box
+                            </span>
+                          </div>
+                        )}
+                      </>
+                    )}
+
+                    {selectionBox && (
+                      <div
+                        className="absolute border-2 border-dashed border-amber-400 bg-amber-400/20 pointer-events-none"
+                        style={{
+                          left: selectionBox.x * pageSize.width,
+                          top: selectionBox.y * pageSize.height,
+                          width: selectionBox.w * pageSize.width,
+                          height: selectionBox.h * pageSize.height,
+                        }}
+                      />
+                    )}
+                  </div>
+                </div>
+
+                <div className={`mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono ${muted}`}>
+                  <span>
+                    {hideCroppedText ? (
+                      <span className="flex items-center gap-1.5">
+                        <Eraser className="w-3.5 h-3.5 text-rose-500" /> everything outside the box is deleted for good
+                      </span>
+                    ) : (
+                      <span className="flex items-center gap-1.5">
+                        <Highlighter className="w-3.5 h-3.5 text-amber-500" /> crop only, text layer preserved
+                      </span>
+                    )}
+                  </span>
+                  <span>{croppedPageCount} of {numPages} pages will change</span>
+                </div>
+              </div>
+
+              {/* Live result preview */}
+              <div className={`rounded-2xl border p-4 space-y-3 ${panel}`}>
+                <div className="flex items-center gap-1.5 text-xs font-bold">
+                  <Eye className="w-3.5 h-3.5 text-rose-500" />
+                  <span className={heading}>Page {pageIndex + 1} result</span>
+                </div>
+                <div className={`rounded-xl overflow-hidden flex items-center justify-center p-2 ${dark ? 'bg-black/30' : 'bg-slate-100'}`}>
+                  {pageSize.width > 0 ? (
+                    <canvas
+                      ref={miniRef}
+                      className="rounded bg-white shadow max-w-full"
+                      style={{
+                        width: 200,
+                        height: Math.max(
+                          40,
+                          Math.min(
+                            300,
+                            200 * ((currentRect.h * pageSize.height) / Math.max(1, currentRect.w * pageSize.width)),
+                          ),
+                        ),
+                      }}
+                    />
+                  ) : (
+                    <div className={`text-xs ${muted}`}>Rendering…</div>
+                  )}
+                </div>
+
+                <div className={`space-y-1.5 text-[11px] font-mono ${muted}`}>
+                  <div className="flex items-center justify-between">
+                    <span>New size</span>
+                    <span className={`font-bold ${heading}`}>
+                      {Math.round(currentRect.w * (pageSize.width / zoom || 0))} ×{' '}
+                      {Math.round(currentRect.h * (pageSize.height / zoom || 0))} px
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span>Pages cropped</span>
+                    <span className={`font-bold ${heading}`}>{croppedPageCount}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span>Text runs deleted</span>
+                    <span className={`font-bold ${heading}`}>{totalSelectedText}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span>Output</span>
+                    <span className={`font-bold ${heading}`}>{flatten ? `Flattened ${dpi} DPI` : 'Vector PDF'}</span>
+                  </div>
+                </div>
+
+                {pageHits.length === 0 && !rendering && (
+                  <p className={`text-[11px] leading-relaxed ${muted}`}>
+                    <Sparkles className="w-3 h-3 inline text-amber-500 mr-1" />
+                    This page has no selectable text (likely a scan). Use flatten mode to be extra safe.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {pageHits.length > 0 && (
+              <div className={`rounded-2xl border p-4 ${panel}`}>
+                <div className="flex items-center justify-between mb-2">
+                  <span className={`text-xs font-bold flex items-center gap-1.5 ${heading}`}>
+                    <Type className="w-3.5 h-3.5 text-rose-500" /> Text on this page
+                  </span>
+                  {selectedIndices.length > 0 && (
+                    <button
+                      onClick={() => clearTextSelection(false)}
+                      className="text-[11px] font-bold text-rose-500 hover:text-rose-400 flex items-center gap-1"
+                    >
+                      <Check className="w-3 h-3" /> clear page selection
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                  {pageHits.slice(0, 240).map((hit) => {
+                    const isSelected = selectedIndices.includes(hit.index);
+                    return (
+                      <button
+                        key={hit.index}
+                        onClick={() => toggleTextHit(hit.index)}
+                        className={`px-2 py-1 rounded-md text-[11px] border transition max-w-[220px] truncate ${
+                          isSelected
+                            ? 'bg-rose-500/20 border-rose-500/60 text-rose-400 line-through'
+                            : dark
+                            ? 'border-white/[0.08] text-slate-300 hover:border-rose-400/50'
+                            : 'border-slate-200 text-slate-700 hover:border-rose-300 bg-white'
+                        }`}
+                        title={hit.str}
+                      >
+                        {hit.str.trim().slice(0, 40) || '·'}
+                      </button>
+                    );
+                  })}
+                  {pageHits.length > 240 && (
+                    <span className={`text-[11px] ${muted}`}>+{pageHits.length - 240} more runs…</span>
+                  )}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+
+        <input
+          ref={fileRef}
+          type="file"
+          accept="application/pdf,.pdf"
+          className="hidden"
+          onChange={(e) => {
+            const chosen = e.target.files?.[0];
+            if (chosen) loadFile(chosen);
+            e.target.value = '';
+          }}
+        />
+      </div>
+    </div>
+  );
+}

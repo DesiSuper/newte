@@ -93,6 +93,7 @@ import {
   PDFMetadata,
 } from './utils/pdfProcessor';
 import { PDFPreview } from './components/PDFPreview';
+import { PdfCropTool } from './components/PdfCropTool';
 import { ImageWatermarkTool } from './components/ImageWatermarkTool';
 import { ImageEditTool } from './components/ImageEditTool';
 import { ImageCollageTool } from './components/ImageCollageTool';
@@ -183,6 +184,23 @@ const TOOLS: PDFTool[] = [
     glowColor: 'group-hover:border-amber-500/50 group-hover:shadow-amber-950/40',
     shortcut: 'Ctrl+S',
     shortcutKey: 's',
+  },
+  {
+    id: 'crop-pdf',
+    title: 'Crop PDF',
+    description:
+      'Drag a precise crop box on any page, auto-trim white margins, and permanently delete the text inside the area.',
+    icon: Crop,
+    tag: 'Crop + Erase Text',
+    category: 'edit',
+    acceptTypes: '.pdf',
+    allowsMultiple: false,
+    accentColor: 'text-fuchsia-400',
+    accentBg: 'from-fuchsia-500/20 to-rose-600/10 border-fuchsia-500/30',
+    glowColor: 'group-hover:border-fuchsia-500/50 group-hover:shadow-fuchsia-950/40',
+    popular: true,
+    shortcut: 'Ctrl+Shift+Z',
+    shortcutKey: 'shift+z',
   },
   {
     id: 'img-to-pdf',
@@ -871,9 +889,12 @@ export default function App() {
           return;
         }
 
-        const matchedTool = TOOLS.find(
-          (t) => t.shortcutKey && t.shortcutKey.toLowerCase() === key
-        );
+        const comboKey = `${e.shiftKey ? 'shift+' : ''}${key}`;
+        const matchedTool = TOOLS.find((t) => {
+          if (!t.shortcutKey) return false;
+          const k = t.shortcutKey.toLowerCase();
+          return k === key || k === comboKey;
+        });
 
         if (matchedTool) {
           e.preventDefault();
@@ -1587,7 +1608,7 @@ export default function App() {
                   <span className={`font-mono text-[11px] ${theme === 'dark' ? 'text-slate-400' : 'text-slate-500'}`}>
                     Quick Filters:
                   </span>
-                  {['Batch Compress', 'Watermark on Image', 'Collage Maker', 'Age Calculator', 'Percentage', 'Unit Converter', 'GST Calculator', 'EMI Calculator', 'Merge PDF'].map((tag) => (
+                  {['Crop PDF', 'Batch Compress', 'Watermark on Image', 'Collage Maker', 'Age Calculator', 'Percentage', 'Unit Converter', 'GST Calculator', 'EMI Calculator', 'Merge PDF'].map((tag) => (
                     <button
                       key={tag}
                       onClick={() => setSearchQuery(tag.replace('Batch ', ''))}
@@ -1871,6 +1892,7 @@ export default function App() {
             )}
 
             {/* Dedicated Workspaces for Image Studio & Interactive Calculator Tools */}
+            {selectedToolId === 'crop-pdf' && <PdfCropTool theme={theme} />}
             {selectedToolId === 'image-edit' && <ImageEditTool theme={theme} />}
             {selectedToolId === 'image-watermark' && <ImageWatermarkTool theme={theme} />}
             {selectedToolId === 'image-collage' && <ImageCollageTool theme={theme} />}
@@ -1881,7 +1903,7 @@ export default function App() {
             {selectedToolId === 'emi-calculator' && <EmiCalculatorTool theme={theme} />}
 
             {/* Standard PDF Tools Pipeline */}
-            {!['image-edit', 'image-watermark', 'image-collage', 'age-calculator', 'percentage-calculator', 'unit-converter', 'gst-calculator', 'emi-calculator'].includes(selectedToolId) && (
+            {!['crop-pdf', 'image-edit', 'image-watermark', 'image-collage', 'age-calculator', 'percentage-calculator', 'unit-converter', 'gst-calculator', 'emi-calculator'].includes(selectedToolId) && (
               <>
             {/* ================= BATCH SUMMARY REPORT (When batch completes) ================= */}
             {batchComplete && isBatchableTool && (
