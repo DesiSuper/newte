@@ -567,6 +567,7 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
   };
 
   const selectTextInBox = (box: { x: number; y: number; w: number; h: number }) => {
+    if (!textByPage[pageIndex]) return;
     const px0 = box.x * pageSize.width;
     const py0 = box.y * pageSize.height;
     const px1 = px0 + box.w * pageSize.width;
@@ -584,7 +585,10 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
 
   /** Picks the word whose box contains (or is closest to) a point in CSS px. */
   const toggleTextAtPoint = (px: number, py: number) => {
-    if (!pageHits.length) return;
+    if (!pageHits.length) {
+      if (!textByPage[pageIndex]) setError('Still analysing this page — try again in a second.');
+      return;
+    }
     const exact = pageHits.find(
       (hit) => px >= hit.px.left && px <= hit.px.right && py >= hit.px.top && py <= hit.px.bottom,
     );

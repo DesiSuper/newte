@@ -3,3 +3,5 @@ package-lock.json
 dist/
 .vercel
 .DS_Store
+scripts/text-edit-tests/.tmp_*.mjs
+tmp_*.mjs
