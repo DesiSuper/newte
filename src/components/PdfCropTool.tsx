@@ -16,6 +16,7 @@ import {
   Lock,
   Maximize2,
   MousePointer2,
+  PencilLine,
   RotateCcw,
   Scan,
   Scissors,
@@ -30,6 +31,7 @@ import {
 import { cropPDF, clampRect, isFullPageRect } from '../utils/pdfCrop';
 import type { CropRectNorm } from '../utils/pdfCrop';
 import { formatBytes } from '../utils/pdfProcessor';
+import { PDFPreview } from './PDFPreview';
 import confetti from 'canvas-confetti';
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString();
@@ -153,6 +155,10 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
   const [pageSize, setPageSize] = useState({ width: 0, height: 0 });
   const [renderScale, setRenderScale] = useState(1);
   const [ratioPreset, setRatioPreset] = useState('free');
+  /** Signature of the crop plan the current result was produced from */
+  const [resultSignature, setResultSignature] = useState<string>('');
+  /** Page selected while a result is showing (null = show the result itself) */
+  const [targetPage, setTargetPage] = useState<number | null>(null);
   const [selectionBox, setSelectionBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -173,6 +179,37 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
   const pageHits = textByPage[pageIndex]?.hits ?? [];
   const selectedIndices = removedText[pageIndex] ?? [];
 
+  /** Changes whenever the crop box or the picked text changes. */
+  const planSignature = useMemo(() => {
+    const rectsKey = Object.keys(rects)
+      .sort((a, b) => Number(a) - Number(b))
+      .map((key) => {
+        const r = rects[Number(key)];
+        if (!r || isFullPageRect(r)) return '';
+        return `${key}:${[r.x, r.y, r.w, r.h].map((v) => v.toFixed(4)).join(',')}`;
+      })
+      .filter(Boolean)
+      .join('|');
+    const textKey = Object.keys(removedText)
+      .sort((a, b) => Number(a) - Number(b))
+      .map((key) => `${key}:${[...(removedText[Number(key)] ?? [])].sort((a, b) => a - b).join('.')}`)
+      .filter((entry) => !entry.endsWith(':'))
+      .join('|');
+    return `${rectsKey}#${textKey}`;
+  }, [rects, removedText]);
+
+  const showingResult = Boolean(resultInfo) && targetPage === null;
+  const tooLargeForPreview = Boolean(resultInfo) && (resultInfo?.size ?? 0) > 40 * 1024 * 1024;
+  /** The result is out of date as soon as the crop plan changes */
+  const resultStale = Boolean(resultInfo) && resultSignature !== planSignature;
+  const previewFile = useMemo(() => {
+    if (!resultInfo || tooLargeForPreview) return null;
+    const name = resultInfo.name.replace(/\.pdf$/i, '') || 'cropped';
+    return new File([resultInfo.url], `${name}.pdf`, { type: 'application/pdf' });
+  }, [resultInfo, tooLargeForPreview]);
+  const workingFile = showingResult && previewFile ? previewFile : file;
+
+
   const panel = dark ? 'bg-[#0D0F17] border-white/[0.08]' : 'bg-white border-slate-200';
   const heading = dark ? 'text-white' : 'text-slate-900';
   const muted = dark ? 'text-slate-400' : 'text-slate-500';
@@ -183,6 +220,15 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
       : 'bg-white border-slate-200 text-slate-900 placeholder-slate-400'
   }`;
 
+  const dismissResult = useCallback(() => {
+    setResultInfo((prev) => {
+      if (prev) URL.revokeObjectURL(prev.url);
+      return null;
+    });
+    setResultSignature('');
+    setTargetPage(null);
+  }, []);
+
   /* ---------------- loading ---------------- */
   const loadFile = useCallback(async (next: File) => {
     if (!next.name.toLowerCase().endsWith('.pdf') && next.type !== 'application/pdf') {
@@ -191,10 +237,8 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
     }
     setLoading(true);
     setError(null);
-    setResultInfo((prev) => {
-      if (prev) URL.revokeObjectURL(prev.url);
-      return null;
-    });
+    dismissResult();
+    setTargetPage(null);
     try {
       const buffer = await next.arrayBuffer();
       const doc = await pdfjs.getDocument({ data: new Uint8Array(buffer.slice(0)) }).promise;
@@ -314,13 +358,6 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
   }, [pdf, pageIndex, zoom]);
 
   /* ---------------- crop rect helpers ---------------- */
-  const dismissResult = () => {
-    setResultInfo((prev) => {
-      if (prev) URL.revokeObjectURL(prev.url);
-      return null;
-    });
-  };
-
   const setRectForCurrent = (next: CropRectNorm, opts?: { silentRatio?: boolean }) => {
     const clamped = clampRect(next);
     if (resultInfo) dismissResult();
@@ -580,6 +617,8 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
       resultUrlRef.current = url;
       const base = file.name.replace(/\.[^/.]+$/, '');
       setResultInfo({ url, name: `${base}_cropped.pdf`, size: blob.size });
+      setResultSignature(planSignature);
+      setTargetPage(null);
       confetti({ particleCount: 90, spread: 70, origin: { y: 0.65 } });
     } catch (err) {
       console.error(err);
@@ -678,7 +717,9 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
       onPointerCancel={endDrag}
     >
       {/* ================= SETTINGS ================= */}
-      <div className={`rounded-2xl border p-5 space-y-5 lg:max-h-[80vh] lg:overflow-y-auto ${panel}`}>
+      <div
+        className={`rounded-2xl border p-5 pb-3 space-y-5 lg:max-h-[calc(100vh-9rem)] lg:overflow-y-auto lg:sticky lg:top-4 ${panel}`}
+      >
         <div>
           <p className="text-[11px] font-bold tracking-[0.18em] text-rose-500">DOCUFLOW CROP STUDIO</p>
           <h3 className={`font-display text-2xl font-bold ${heading}`}>Crop PDF</h3>
@@ -918,44 +959,56 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
         </div>
 
         {/* Result / export */}
-        <div className="sticky bottom-0 pt-2">
+        <div
+          className={`lg:sticky lg:bottom-0 z-20 -mx-5 px-5 pt-3 pb-1 mt-1 border-t backdrop-blur-md ${
+            dark
+              ? 'bg-[#0D0F17]/95 border-white/[0.08]'
+              : 'bg-white/95 border-slate-200'
+          }`}
+        >
           {resultInfo ? (
-            <div className="space-y-2">
-              <div
-                className={`flex items-center justify-between text-[11px] font-mono px-3 py-2 rounded-xl border ${
-                  dark ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                }`}
-              >
-                <span className="truncate max-w-[180px]">{resultInfo.name}</span>
-                <span>{formatBytes(resultInfo.size)}</span>
+            <div className="space-y-1.5">
+              <div className="flex gap-2">
+                <button
+                  onClick={download}
+                  className="flex-1 py-3.5 rounded-xl font-bold text-white flex items-center justify-center gap-2 bg-gradient-to-r from-emerald-600 to-teal-500 shadow-lg shadow-emerald-900/30 hover:brightness-110 transition"
+                >
+                  <Download className="w-4 h-4" /> Download PDF
+                </button>
+                <button
+                  onClick={dismissResult}
+                  title="Keep editing"
+                  className={`px-3.5 rounded-xl border transition ${
+                    dark
+                      ? 'border-white/[0.12] text-slate-300 hover:bg-white/[0.06]'
+                      : 'border-slate-200 text-slate-600 hover:bg-slate-50 bg-white'
+                  }`}
+                >
+                  <PencilLine className="w-4 h-4" />
+                </button>
               </div>
-              <button
-                onClick={download}
-                className="w-full py-3.5 rounded-xl font-bold text-white flex items-center justify-center gap-2 bg-gradient-to-r from-emerald-600 to-teal-500 shadow-lg shadow-emerald-900/30 hover:brightness-110 transition"
-              >
-                <Download className="w-4 h-4" /> Download cropped PDF
-              </button>
-              <button
-                onClick={dismissResult}
-                className={`w-full py-2 rounded-xl text-[11px] font-bold border ${dark ? 'border-white/[0.1] text-slate-300' : 'border-slate-200 text-slate-600'}`}
-              >
-                Keep editing
-              </button>
+              <p className={`text-[10px] font-mono text-center truncate ${muted}`} title={resultInfo.name}>
+                {resultInfo.name} · {formatBytes(resultInfo.size)}
+              </p>
             </div>
           ) : (
-            <button
-              onClick={runCrop}
-              disabled={!pdf || busy || loading || croppedPageCount === 0}
-              className="w-full py-3.5 rounded-xl font-bold text-white flex items-center justify-center gap-2 bg-gradient-to-r from-rose-600 via-rose-500 to-amber-500 shadow-lg shadow-rose-900/40 hover:brightness-110 transition disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Scissors className="w-4 h-4" />}
-              {busy ? 'Cropping…' : `Crop ${croppedPageCount || ''} ${croppedPageCount === 1 ? 'page' : 'pages'}`}
-            </button>
+            <>
+              <button
+                onClick={runCrop}
+                disabled={!pdf || busy || loading || croppedPageCount === 0}
+                className="w-full py-3.5 rounded-xl font-bold text-white flex items-center justify-center gap-2 bg-gradient-to-r from-rose-600 via-rose-500 to-amber-500 shadow-lg shadow-rose-900/40 hover:brightness-110 transition disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Scissors className="w-4 h-4" />}
+                {busy ? 'Cropping…' : `Crop ${croppedPageCount || ''} ${croppedPageCount === 1 ? 'page' : 'pages'}`}
+              </button>
+              <p className={`text-center text-[10px] mt-2 ${muted}`}>
+                Runs locally in your browser · nothing is uploaded
+              </p>
+            </>
           )}
-          <p className={`text-center text-[10px] mt-2 ${muted}`}>
-            Runs locally in your browser · nothing is uploaded
-          </p>
         </div>
+        {/* keeps the last control clear of the sticky action bar */}
+        <div className="h-1" aria-hidden />
       </div>
 
       {/* ================= WORKSPACE ================= */}
@@ -1031,10 +1084,42 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
             {/* Toolbar */}
             <div className={`rounded-2xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 ${panel}`}>
               <div className="flex items-center gap-2 min-w-0">
-                <FileText className="w-4 h-4 text-rose-500 shrink-0" />
-                <span className={`text-xs font-semibold truncate max-w-[220px] ${heading}`}>{file.name}</span>
+                {resultInfo ? (
+                  <div className={`flex items-center p-0.5 rounded-xl border ${dark ? 'border-white/[0.08] bg-white/[0.03]' : 'border-slate-200 bg-slate-50'}`}>
+                    <button
+                      onClick={() => setTargetPage(pageIndex)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 transition ${
+                        !showingResult
+                          ? dark
+                            ? 'bg-white/10 text-white'
+                            : 'bg-white text-slate-900 shadow-xs'
+                          : muted
+                      }`}
+                    >
+                      <Crop className="w-3 h-3" /> Original
+                    </button>
+                    <button
+                      onClick={() => setTargetPage(null)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 transition ${
+                        showingResult
+                          ? dark
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : 'bg-white text-emerald-700 shadow-xs'
+                          : muted
+                      }`}
+                    >
+                      <Eye className="w-3 h-3" /> Result
+                    </button>
+                  </div>
+                ) : (
+                  <FileText className="w-4 h-4 text-rose-500 shrink-0" />
+                )}
+                <span className={`text-xs font-semibold truncate max-w-[180px] ${heading}`}>
+                  {showingResult ? resultInfo?.name : file.name}
+                </span>
                 <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${dark ? 'bg-white/[0.06] text-slate-400' : 'bg-slate-100 text-slate-600'}`}>
-                  {numPages} {numPages === 1 ? 'page' : 'pages'} · {formatBytes(file.size)}
+                  {numPages} {numPages === 1 ? 'page' : 'pages'} ·{' '}
+                  {formatBytes(showingResult && resultInfo ? resultInfo.size : file.size)}
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -1086,6 +1171,34 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
               </div>
             </div>
 
+            {showingResult && previewFile ? (
+              <div className="space-y-3">
+                <PDFPreview
+                  file={previewFile}
+                  fileName={resultInfo?.name}
+                  fileSize={resultInfo?.size}
+                  theme={theme}
+                  className="animate-fade-in"
+                />
+                {resultStale && (
+                  <div
+                    className={`rounded-xl border px-4 py-2.5 text-[11px] font-mono ${
+                      dark
+                        ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+                        : 'border-amber-200 bg-amber-50 text-amber-800'
+                    }`}
+                  >
+                    Crop settings changed after this export — run the crop again to refresh the result.
+                  </div>
+                )}
+              </div>
+            ) : tooLargeForPreview && showingResult ? (
+              <div className={`rounded-2xl border p-8 text-center space-y-2 ${panel}`}>
+                <Eye className="w-6 h-6 text-rose-500 mx-auto" />
+                <p className={`text-sm font-bold ${heading}`}>Result ready ({formatBytes(resultInfo?.size ?? 0)})</p>
+                <p className={`text-xs ${muted}`}>Too large to preview in the browser — download it to check.</p>
+              </div>
+            ) : (
             <div className="grid xl:grid-cols-[1fr_248px] gap-4 items-start">
               {/* Stage */}
               <div className={`rounded-2xl border p-4 ${panel}`}>
@@ -1345,6 +1458,7 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
                 )}
               </div>
             </div>
+            )}
 
             {pageHits.length > 0 && (
               <div className={`rounded-2xl border p-4 ${panel}`}>
