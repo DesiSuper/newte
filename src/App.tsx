@@ -189,9 +189,9 @@ const TOOLS: PDFTool[] = [
     id: 'crop-pdf',
     title: 'Crop PDF',
     description:
-      'Drag a precise crop box on any page, auto-trim white margins, and permanently delete the text inside the area.',
+      'Drag a precise crop box, auto-trim margins, and permanently erase picked text, signatures, stamps and images — on one page or every page at once.',
     icon: Crop,
-    tag: 'Crop + Erase Text',
+    tag: 'Crop + Erase Text & Ink',
     category: 'edit',
     acceptTypes: '.pdf',
     allowsMultiple: false,

@@ -40,6 +40,12 @@ export interface TextEditPlan {
   keepRect?: PdfRect;
   /** Areas whose glyphs must go (interactive picks, *displayed* page space). */
   selections?: PdfRect[];
+  /**
+   * Areas handed over as *forbidden* zones (display space): every glyph whose
+   * centre or full box falls inside is deleted, including glyphs that merely
+   * overlap the edge. Used by "pick text" in permanent mode.
+   */
+  near?: PdfRect[];
   /** Delete all text on the page. */
   wipeAll?: boolean;
 }
@@ -57,6 +63,20 @@ export interface TextEditResult {
   totalGlyphs: number;
   totalRuns: number;
   verified: boolean;
+}
+
+/** Text, images and vector shapes found inside a rectangle. */
+export interface DrawingReport {
+  /** number of painted paths (filled or stroked) inside the area */
+  paths: number;
+  /** number of path segments (lines / curves / rectangles) inside the area */
+  segments: number;
+  /** number of `Do` image or form XObject placements inside the area */
+  xobjects: number;
+  /** number of glyphs inside the area */
+  glyphs: number;
+  /** total ink elements – convenient single "is it empty" number */
+  total: number;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1202,6 +1222,587 @@ const centreInside = (box: PdfRect, area: PdfRect) => {
 const insideArea = (box: PdfRect, area: PdfRect) =>
   box.x0 >= area.x0 - 0.5 && box.x1 <= area.x1 + 0.5 && box.y0 >= area.y0 - 0.5 && box.y1 <= area.y1 + 0.5;
 
+
+/* ------------------------------------------------------------------ */
+/* vector graphics + images                                            */
+/* ------------------------------------------------------------------ */
+
+interface DrawingOps {
+  /** strokes/fills of the current path: [x0, y0, x1, y1] arrays */
+  pathBoxes: PdfRect[];
+  /** point cloud of the path being built (for a tight bbox) */
+  currentPoints: { x: number; y: number }[];
+  currentSegments: number;
+  /** painted paths, one entry per fill/stroke operation */
+  painted: { box: PdfRect; visible: boolean }[];
+  paintedSegments: number;
+  /** per painted path, how many path segments it had */
+  paintedSegmentCounts: number[];
+  /** XObject placements (images, forms) in user space */
+  xobjects: { box: PdfRect; name: string }[];
+  /** segments of the path currently being built (for counting on paint) */
+  segmentsThisPath: number;
+}
+
+const emptyDrawing = (): DrawingOps => ({
+  pathBoxes: [],
+  currentPoints: [],
+  currentSegments: 0,
+  painted: [],
+  paintedSegments: 0,
+  paintedSegmentCounts: [],
+  xobjects: [],
+  segmentsThisPath: 0,
+});
+
+/**
+ * Walks the page content streams and records every painted path and every
+ * XObject placement, together with the text it covers. Paths left with the
+ * default fill colour at zero line width are flagged as invisible, which is the
+ * usual way a "hidden" background layer is written.
+ */
+function analyzeDrawings(doc: PDFDocument, page: PDFPage): DrawingOps {
+  const out = emptyDrawing();
+  const entries = pageContentEntries(doc, page);
+  const resources = pageResources(doc, page);
+  const xobjectsFor = (name: string) => {
+    const list = resources ? doc.context.lookup(resources.get(PDFName.of('XObject')) as PDFRef) : undefined;
+    if (!(list instanceof PDFDict)) return null;
+    const ref = list.get(PDFName.of(name));
+    const obj = ref ? doc.context.lookup(ref) : undefined;
+    return obj instanceof PDFStream || obj instanceof PDFRawStream ? (obj as PDFStream) : null;
+  };
+
+  const ctmStack: Matrix[] = [];
+  let ctm: Matrix = copyMatrix(IDENTITY as Matrix);
+  let lineWidth = 1;
+  let fillLum = 0;
+  let strokeLum = 0;
+
+  const resetPath = () => {
+    out.currentPoints = [];
+    out.segmentsThisPath = 0;
+  };
+  const addPoint = (x: number, y: number) => {
+    const p = pointTo(ctm, x, y);
+    out.currentPoints.push(p);
+  };
+  const bbox = (points: { x: number; y: number }[]): PdfRect | null => {
+    if (!points.length) return null;
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    for (const p of points) {
+      if (p.x < x0) x0 = p.x;
+      if (p.x > x1) x1 = p.x;
+      if (p.y < y0) y0 = p.y;
+      if (p.y > y1) y1 = p.y;
+    }
+    return { x0, y0, x1, y1 };
+  };
+  const paint = (visible: boolean) => {
+    const box = bbox(out.currentPoints);
+    if (box) {
+      out.painted.push({ box, visible });
+      out.paintedSegmentCounts.push(out.segmentsThisPath);
+      out.paintedSegments += out.segmentsThisPath;
+    }
+    resetPath();
+  };
+
+  for (const entry of entries) {
+    const bytes = decodedStream(doc, entry);
+    if (!bytes) continue;
+    const operands: Token[] = [];
+    const numAt = (k: number) => {
+      const tok = operands[operands.length - k];
+      return tok && tok.kind === 'num' ? tok.value ?? 0 : 0;
+    };
+    let i = 0;
+
+    while (true) {
+      const tok = readToken(bytes, i);
+      if (!tok || tok.end <= i) break;
+      i = tok.end;
+      if (tok.kind !== 'op') {
+        operands.push(tok);
+        if (operands.length > 32) operands.shift();
+        continue;
+      }
+
+      switch (tok.text) {
+        case 'q':
+          ctmStack.push(copyMatrix(ctm));
+          break;
+        case 'Q':
+          ctm = ctmStack.pop() ?? copyMatrix(IDENTITY as Matrix);
+          break;
+        case 'cm': {
+          const m: Matrix = [numAt(6), numAt(5), numAt(4), numAt(3), numAt(2), numAt(1)];
+          ctm = mul(m, ctm);
+          break;
+        }
+        case 'w':
+          lineWidth = numAt(1);
+          break;
+        case 'G':
+          strokeLum = numAt(1);
+          break;
+        case 'g':
+          fillLum = numAt(1);
+          break;
+        case 'RG':
+          strokeLum = (numAt(3) + numAt(2) + numAt(1)) / 3;
+          break;
+        case 'rg':
+          fillLum = (numAt(3) + numAt(2) + numAt(1)) / 3;
+          break;
+        case 'K':
+          strokeLum = 1 - Math.min(1, numAt(4));
+          break;
+        case 'k':
+          fillLum = 1 - Math.min(1, numAt(4));
+          break;
+        case 'm':
+        case 'l':
+          addPoint(numAt(2), numAt(1));
+          out.segmentsThisPath += 1;
+          break;
+        case 'c':
+          addPoint(numAt(6), numAt(5));
+          addPoint(numAt(4), numAt(3));
+          addPoint(numAt(2), numAt(1));
+          out.segmentsThisPath += 1;
+          break;
+        case 'v':
+        case 'y':
+          addPoint(numAt(4), numAt(3));
+          addPoint(numAt(2), numAt(1));
+          out.segmentsThisPath += 1;
+          break;
+        case 're': {
+          const x = numAt(4);
+          const y = numAt(3);
+          const w = numAt(2);
+          const h = numAt(1);
+          addPoint(x, y);
+          addPoint(x + w, y);
+          addPoint(x + w, y + h);
+          addPoint(x, y + h);
+          out.segmentsThisPath += 4;
+          break;
+        }
+        case 'h':
+          break;
+        case 'S':
+        case 's':
+          paint(lineWidth > 0.01 && strokeLum < 0.98);
+          break;
+        case 'f':
+        case 'F':
+        case 'f*':
+        case 'B':
+        case 'B*':
+        case 'b':
+        case 'b*':
+          paint(fillLum < 0.98);
+          break;
+        case 'n':
+          resetPath();
+          break;
+        case 'Do': {
+          const nameTok = operands[operands.length - 1];
+          const name = nameTok && nameTok.kind === 'name' ? nameTok.text.replace(/^\//, '') : '';
+          const xobj = name ? xobjectsFor(name) : null;
+          const box = bbox([
+            pointTo(ctm, 0, 0),
+            pointTo(ctm, 1, 0),
+            pointTo(ctm, 0, 1),
+            pointTo(ctm, 1, 1),
+          ]);
+          // images always live inside the unit square; forms are approximated
+          // by their matrix (close enough to report "there is ink here")
+          if (box && xobj) out.xobjects.push({ box, name });
+          break;
+        }
+        case 'BT':
+        case 'ET':
+          break;
+        case 'BI':
+          i = skipInlineImage(bytes, i);
+          break;
+        default:
+          break;
+      }
+      operands.length = 0;
+    }
+  }
+  return out;
+}
+
+function pageResources(doc: PDFDocument, page: PDFPage): PDFDict | undefined {
+  const node = page.node as PDFPageLeaf & { getInheritableAttribute?: (n: PDFName) => unknown };
+  const resources =
+    (typeof node.getInheritableAttribute === 'function'
+      ? (node.getInheritableAttribute(PDFName.of('Resources')) as PDFDict | undefined)
+      : node.Resources()) ?? undefined;
+  return resources instanceof PDFDict ? resources : undefined;
+}
+
+const rectOverlap = (a: PdfRect, b: PdfRect) =>
+  a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0;
+
+/** Reports what is drawn inside an area (display space) of a page. */
+export function drawingInArea(
+  doc: PDFDocument,
+  pageIndex: number,
+  area: PdfRect,
+  opts: { includeHidden?: boolean } = {},
+): DrawingReport {
+  const page = doc.getPages()[pageIndex];
+  if (!page) return { paths: 0, segments: 0, xobjects: 0, glyphs: 0, total: 0 };
+  const box = page.getCropBox();
+  const user = displayRectToUserSpace(area, page.getRotation().angle, box.width, box.height);
+  const drawings = analyzeDrawings(doc, page);
+
+  let paths = 0;
+  let segments = 0;
+  drawings.painted.forEach((path, index) => {
+    if (!path.visible && !opts.includeHidden) return;
+    if (!rectOverlap(path.box, user)) return;
+    paths += 1;
+    segments += drawings.paintedSegmentCounts[index] ?? 0;
+  });
+  const xobjects = drawings.xobjects.filter((x) => rectOverlap(x.box, user)).length;
+  const glyphs = glyphBoxesForDisplay(doc, pageIndex).filter((g) =>
+    rectOverlap(g.userRect, user),
+  ).length;
+
+  return { paths, segments, xobjects, glyphs, total: paths + xobjects + glyphs };
+}
+
+/**
+ * Removes every painted path and XObject placement that touches one of the
+ * given areas. Text is handled by {@link removeTextFromPages}; this function is
+ * what makes "delete this signature / stamp / logo" actually permanent.
+ */
+export function removeDrawingsFromPages(
+  doc: PDFDocument,
+  plans: { pageIndex: number; areas: PdfRect[]; includeHidden?: boolean }[],
+): { removedPaths: number; removedXobjects: number } {
+  let removedPaths = 0;
+  let removedXobjects = 0;
+
+  for (const plan of plans) {
+    const page = doc.getPages()[plan.pageIndex];
+    if (!page || !plan.areas.length) continue;
+    const box = page.getCropBox();
+    const rotation = page.getRotation().angle;
+    const zones = plan.areas.map((area) => displayRectToUserSpace(area, rotation, box.width, box.height));
+    const entries = pageContentEntries(doc, page);
+    const resources = pageResources(doc, page);
+
+    for (const entry of entries) {
+      const bytes = decodedStream(doc, entry);
+      if (!bytes) continue;
+
+      const edits: { start: number; end: number; text: string }[] = [];
+      const ctmStack: Matrix[] = [];
+      let ctm: Matrix = copyMatrix(IDENTITY as Matrix);
+      let lineWidth = 1;
+      let fillLum = 0;
+      let strokeLum = 0;
+      let opStart = 0;
+      let points: { x: number; y: number }[] = [];
+      let segmentsThisPath = 0;
+      let pathStart = 0;
+      const operands: Token[] = [];
+
+      const addPoint = (x: number, y: number) => {
+        points.push(pointTo(ctm, x, y));
+      };
+      const boxOf = (): PdfRect | null => {
+        if (!points.length) return null;
+        let x0 = Infinity;
+        let y0 = Infinity;
+        let x1 = -Infinity;
+        let y1 = -Infinity;
+        for (const p of points) {
+          if (p.x < x0) x0 = p.x;
+          if (p.x > x1) x1 = p.x;
+          if (p.y < y0) y0 = p.y;
+          if (p.y > y1) y1 = p.y;
+        }
+        return { x0, y0, x1, y1 };
+      };
+      const numAt = (k: number) => {
+        const tok = operands[operands.length - k];
+        return tok && tok.kind === 'num' ? tok.value ?? 0 : 0;
+      };
+      const drop = (from: number, to: number) => {
+        if (to > from) edits.push({ start: from, end: to, text: '' });
+      };
+      const overlapsAny = (rect: PdfRect) =>
+        zones.some((zone) => rectOverlap(rect, zone)) ||
+        zones.some((zone) => rect.x0 >= zone.x0 && rect.x1 <= zone.x1 && rect.y0 >= zone.y0 && rect.y1 <= zone.y1);
+
+      let i = 0;
+      while (true) {
+        const tok = readToken(bytes, i);
+        if (!tok || tok.end <= i) break;
+        const tokStart = tok.start;
+        i = tok.end;
+        if (tok.kind !== 'op') {
+          if (!opStart) opStart = tokStart;
+          operands.push(tok);
+          if (operands.length > 32) operands.shift();
+          continue;
+        }
+        if (!opStart) opStart = tokStart;
+
+        switch (tok.text) {
+          case 'q':
+            ctmStack.push(copyMatrix(ctm));
+            break;
+          case 'Q':
+            ctm = ctmStack.pop() ?? copyMatrix(IDENTITY as Matrix);
+            break;
+          case 'cm': {
+            const m: Matrix = [numAt(6), numAt(5), numAt(4), numAt(3), numAt(2), numAt(1)];
+            ctm = mul(m, ctm);
+            break;
+          }
+          case 'w':
+            lineWidth = numAt(1);
+            break;
+          case 'G':
+            strokeLum = numAt(1);
+            break;
+          case 'g':
+            fillLum = numAt(1);
+            break;
+          case 'RG':
+            strokeLum = (numAt(3) + numAt(2) + numAt(1)) / 3;
+            break;
+          case 'rg':
+            fillLum = (numAt(3) + numAt(2) + numAt(1)) / 3;
+            break;
+          case 'K':
+            strokeLum = 1 - Math.min(1, numAt(4));
+            break;
+          case 'k':
+            fillLum = 1 - Math.min(1, numAt(4));
+            break;
+          case 'm':
+          case 'l':
+            addPoint(numAt(2), numAt(1));
+            segmentsThisPath += 1;
+            break;
+          case 'c':
+            addPoint(numAt(6), numAt(5));
+            addPoint(numAt(4), numAt(3));
+            addPoint(numAt(2), numAt(1));
+            segmentsThisPath += 1;
+            break;
+          case 'v':
+          case 'y':
+            addPoint(numAt(4), numAt(3));
+            addPoint(numAt(2), numAt(1));
+            segmentsThisPath += 1;
+            break;
+          case 're': {
+            const x = numAt(4);
+            const y = numAt(3);
+            const w = numAt(2);
+            const h = numAt(1);
+            addPoint(x, y);
+            addPoint(x + w, y);
+            addPoint(x + w, y + h);
+            addPoint(x, y + h);
+            segmentsThisPath += 4;
+            break;
+          }
+          case 'S':
+          case 's':
+          case 'f':
+          case 'F':
+          case 'f*':
+          case 'B':
+          case 'B*':
+          case 'b':
+          case 'b*':
+          case 'n': {
+            const rect = boxOf();
+            const visible =
+              tok.text === 'n'
+                ? false
+                : tok.text === 'S' || tok.text === 's'
+                ? lineWidth > 0.01 && strokeLum < 0.98
+                : fillLum < 0.98;
+            if (rect && tok.text !== 'n' && (visible || plan.includeHidden !== false) && overlapsAny(rect)) {
+              // the whole path (from its first operator to the paint operator)
+              // disappears; the surrounding state is untouched because `q`/`Q`
+              // pairs are never split by this range
+              drop(pathStart, tok.end);
+              removedPaths += 1;
+            }
+            points = [];
+            segmentsThisPath = 0;
+            pathStart = 0;
+            break;
+          }
+          case 'Do': {
+            // only drop XObjects that sit squarely inside the area, and only
+            // when they are images (never a form that might also paint text)
+            const rect = boxOf() ?? {
+              x0: pointTo(ctm, 0, 0).x,
+              y0: pointTo(ctm, 0, 0).y,
+              x1: pointTo(ctm, 1, 1).x,
+              y1: pointTo(ctm, 1, 1).y,
+            };
+            const nameTok = operands[operands.length - 1];
+            const name = nameTok && nameTok.kind === 'name' ? nameTok.text.replace(/^\//, '') : '';
+            const list = resources ? doc.context.lookup(resources.get(PDFName.of('XObject')) as PDFRef) : undefined;
+            const ref = list instanceof PDFDict && name ? list.get(PDFName.of(name)) : undefined;
+            const obj = ref ? doc.context.lookup(ref) : undefined;
+            const subtype = obj instanceof PDFStream ? String(obj.dict.get(PDFName.of('Subtype')) ?? '') : '';
+            const isForm = subtype.includes('Form');
+            if (!isForm) {
+              const placed = {
+                x0: pointTo(ctm, 0, 0).x,
+                y0: pointTo(ctm, 0, 0).y,
+                x1: pointTo(ctm, 1, 1).x,
+                y1: pointTo(ctm, 1, 1).y,
+              };
+              const rectPlaced = {
+                x0: Math.min(placed.x0, placed.x1),
+                y0: Math.min(placed.y0, placed.y1),
+                x1: Math.max(placed.x0, placed.x1),
+                y1: Math.max(placed.y0, placed.y1),
+              };
+              const inside = zones.some(
+                (zone) =>
+                  rectPlaced.x0 >= zone.x0 - 1 &&
+                  rectPlaced.x1 <= zone.x1 + 1 &&
+                  rectPlaced.y0 >= zone.y0 - 1 &&
+                  rectPlaced.y1 <= zone.y1 + 1,
+              );
+              if (inside) {
+                drop(pathStart || opStart, tok.end);
+                removedXobjects += 1;
+              }
+            }
+            points = [];
+            segmentsThisPath = 0;
+            pathStart = 0;
+            break;
+          }
+          case 'BT':
+          case 'ET':
+            // text is edited by the text engine, never here
+            break;
+          case 'BI':
+            i = skipInlineImage(bytes, i);
+            break;
+          default:
+            break;
+        }
+
+        // remember where the next path starts (operators before the first
+        // path construction operator belong to the path's operators too)
+        if (
+          ['m', 'l', 'c', 'v', 'y', 're'].includes(tok.text) &&
+          !pathStart
+        ) {
+          pathStart = opStart;
+        }
+        if (tok.text === 'q' || tok.text === 'Q' || tok.text === 'cm') {
+          pathStart = 0;
+        }
+        operands.length = 0;
+        opStart = 0;
+      }
+
+      if (edits.length) {
+        const next = applyEditsToBytes(bytes, edits);
+        const replacement = doc.context.flateStream(next);
+        if (entry.ref) doc.context.assign(entry.ref, replacement);
+        else {
+          const contents = page.node.Contents();
+          const index = entries.indexOf(entry);
+          if (contents instanceof PDFArray && index >= 0) {
+            contents.set(index, doc.context.register(replacement));
+          }
+        }
+      }
+    }
+  }
+
+  return { removedPaths, removedXobjects };
+}
+
+/** Finds text that repeats in the same spot on many pages (headers, footers, stamps). */
+export function repeatedTextAreas(doc: PDFDocument, minPages = 3): { rect: PdfRect; pageCount: number }[] {
+  const pages = doc.getPages();
+  if (pages.length < minPages) return [];
+  const buckets = new Map<string, { rect: PdfRect; pages: Set<number> }>();
+
+  pages.forEach((_page, pageIndex) => {
+    const words = wordBoxesForDisplay(doc, pageIndex);
+    for (const word of words) {
+      const rect = word.rect;
+      const h = Math.max(1, rect.y1 - rect.y0);
+      const key = [
+        Math.round(rect.y0 / Math.max(2, h * 0.5)),
+        Math.round(rect.x0 / Math.max(2, h * 0.5)),
+        Math.round(rect.x1 - rect.x0),
+      ].join(':');
+      const existing = buckets.get(key);
+      if (existing) {
+        existing.pages.add(pageIndex);
+        existing.rect = {
+          x0: Math.min(existing.rect.x0, rect.x0),
+          y0: Math.min(existing.rect.y0, rect.y0),
+          x1: Math.max(existing.rect.x1, rect.x1),
+          y1: Math.max(existing.rect.y1, rect.y1),
+        };
+      } else {
+        buckets.set(key, { rect: { ...rect }, pages: new Set([pageIndex]) });
+      }
+    }
+  });
+
+  const found = [...buckets.values()]
+    .filter((entry) => entry.pages.size >= minPages)
+    .map((entry) => ({ rect: entry.rect, pageCount: entry.pages.size }))
+    .sort((a, b) => b.pageCount - a.pageCount);
+
+  // A header is a row of words, so glue everything that shares a baseline into
+  // one band – otherwise the user would have to click each word separately.
+  const bands: { rect: PdfRect; pageCount: number }[] = [];
+  for (const entry of found) {
+    const h = Math.max(1, entry.rect.y1 - entry.rect.y0);
+    const band = bands.find(
+      (b) =>
+        b.pageCount === entry.pageCount &&
+        Math.abs(b.rect.y0 - entry.rect.y0) < h * 0.6 &&
+        Math.abs(b.rect.y1 - entry.rect.y1) < h * 0.6,
+    );
+    if (band) {
+      band.rect = {
+        x0: Math.min(band.rect.x0, entry.rect.x0),
+        y0: Math.min(band.rect.y0, entry.rect.y0),
+        x1: Math.max(band.rect.x1, entry.rect.x1),
+        y1: Math.max(band.rect.y1, entry.rect.y1),
+      };
+    } else {
+      bands.push({ rect: { ...entry.rect }, pageCount: entry.pageCount });
+    }
+  }
+  return bands.sort((a, b) => b.pageCount - a.pageCount);
+}
+
 /* ------------------------------------------------------------------ */
 /* public API                                                          */
 /* ------------------------------------------------------------------ */
@@ -1224,6 +1825,12 @@ export async function removeTextFromPages(doc: PDFDocument, plans: TextEditPlan[
     // is nearest to the pointer.
     const words = wordBoxesForDisplay(doc, plan.pageIndex);
     const selections: PdfRect[] = [];
+    // near (a.k.a. permanent) zones, converted from displayed to user space
+    const pageBox = page.getCropBox();
+    const rotation = page.getRotation().angle;
+    const nearAreas: PdfRect[] = (plan.near ?? []).map((r) =>
+      displayRectToUserSpace(r, rotation, pageBox.width, pageBox.height),
+    );
     const orderedSelections = [...(plan.selections ?? [])].sort(
       (a, b) => Math.abs(a.x1 - a.x0) * Math.abs(a.y1 - a.y0) - Math.abs(b.x1 - b.x0) * Math.abs(b.y1 - b.y0),
     );
@@ -1269,6 +1876,12 @@ export async function removeTextFromPages(doc: PDFDocument, plans: TextEditPlan[
       if (plan.wipeAll) return true;
       for (const sel of selections) {
         if (centreInside(box, sel) || insideArea(box, sel)) return true;
+      }
+      // "near" areas are used by the permanent picker: a glyph that only partly
+      // overlaps the picked box must go too, otherwise leftovers stay readable
+      for (const zone of nearAreas) {
+        const overlaps = box.x0 < zone.x1 && box.x1 > zone.x0 && box.y0 < zone.y1 && box.y1 > zone.y0;
+        if (overlaps) return true;
       }
       if (keep) {
         // a glyph survives only when its *core* (padding removed) sits fully

@@ -20,6 +20,8 @@ await build({
   logLevel: 'error',
 });
 const crop = await import('./.tmp_crop.mjs?v=' + Date.now());
+// the text engine is bundled separately (pdfCrop re-exports only what it needs)
+const mod = await import('./.tmp_ink.mjs?v=' + Date.now());
 
 const pass = [];
 const fail = [];
@@ -111,6 +113,75 @@ const fileFrom = (bytes, name = 'test.pdf') => new File([bytes], name, { type: '
   const t = (await textOf(res.bytes))[0];
   check('flatten: no selectable text', t.text.trim() === '', JSON.stringify(t.text));
   check('flatten: verified flag', res.verified === true);
+}
+
+/* 5. pick an ink area: text + shapes + image all go, other content stays */
+{
+  const doc = await PDFDocument.create();
+  const f = await doc.embedFont(StandardFonts.Helvetica);
+  const p = doc.addPage([400, 500]);
+  p.drawText('KEEP THIS', { x: 40, y: 460, size: 14, font: f });
+  p.drawText('SIGNED', { x: 60, y: 200, size: 16, font: f });
+  p.drawRectangle({ x: 50, y: 180, width: 200, height: 50, borderColor: rgb(0.8, 0, 0), borderWidth: 2 });
+  const png = await doc.embedPng(
+    Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==',
+      'base64',
+    ),
+  );
+  p.drawImage(png, { x: 60, y: 60, width: 80, height: 60 });
+  const bytes = await doc.save();
+
+  // display space: signature box y 250..320, image y 380..440
+  const res = await crop.cropPDF(
+    fileFrom(bytes),
+    [
+      {
+        pageIndex: 0,
+        rect: { x: 0, y: 0, w: 1, h: 1 },
+        removeTextAreas: [{ x0: 45, y0: 250, x1: 260, y1: 320 }],
+        removeInkAreas: [
+          { x0: 45, y0: 250, x1: 260, y1: 320 },
+          { x0: 50, y0: 375, x1: 150, y1: 445 },
+        ],
+      },
+    ],
+    { wipeCroppedText: false },
+  );
+  const t = (await textOf(res.bytes))[0];
+  check('ink pick: signed text gone', !t.text.includes('SIGNED'), t.text);
+  check('ink pick: other text kept', t.text.includes('KEEP THIS'), t.text);
+  check('ink pick: shape removed', res.pathsRemoved > 0, JSON.stringify({ ...res, bytes: 0 }));
+  check('ink pick: image removed', res.imagesRemoved > 0, JSON.stringify({ ...res, bytes: 0 }));
+  check('ink pick: page size untouched', Math.round(t.w) === 400 && Math.round(t.h) === 500, `${t.w}x${t.h}`);
+}
+
+/* 6. repeated headers can be removed on every page through the same pipeline */
+{
+  const doc = await PDFDocument.create();
+  const f = await doc.embedFont(StandardFonts.Helvetica);
+  for (let i = 0; i < 4; i++) {
+    const p = doc.addPage([400, 500]);
+    p.drawText('DRAFT WATERMARK', { x: 110, y: 470, size: 10, font: f, color: rgb(0.7, 0.7, 0.7) });
+    p.drawText(['alpha', 'bravo', 'charlie', 'delta'][i], { x: 40, y: 250, size: 12, font: f });
+  }
+  const bytes = await doc.save();
+  const d = await PDFDocument.load(bytes);
+  const bands = mod.repeatedTextAreas(d, 3);
+  check('repeated: one band detected', bands.length === 1 && bands[0].pageCount === 4, JSON.stringify(bands));
+  const band = bands[0].rect;
+  const res = await crop.cropPDF(
+    fileFrom(bytes),
+    Array.from({ length: 4 }, (_, i) => ({
+      pageIndex: i,
+      rect: { x: 0, y: 0, w: 1, h: 1 },
+      removeTextAreas: [{ x0: band.x0 - 1, y0: band.y0 - 1, x1: band.x1 + 1, y1: band.y1 + 1 }],
+    })),
+    { wipeCroppedText: false },
+  );
+  const pages = await textOf(res.bytes);
+  check('repeated: watermark gone everywhere', pages.every((p) => !p.text.includes('DRAFT')), JSON.stringify(pages.map((p) => p.text)));
+  check('repeated: body text kept', pages[0].text.includes('alpha') && pages[3].text.includes('delta'), JSON.stringify(pages.map((p) => p.text)));
 }
 
 console.log('\nPASS (' + pass.length + ')');

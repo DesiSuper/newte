@@ -5,7 +5,7 @@
  */
 import { PDFDocument, PDFName, PDFArray, PDFRef, PDFStream, PDFNumber, degrees } from 'pdf-lib';
 import { pdfjs } from 'react-pdf';
-import { removeTextFromPages } from './pdfTextEdit';
+import { removeTextFromPages, removeDrawingsFromPages } from './pdfTextEdit';
 import type { PdfRect } from './pdfTextEdit';
 import { decryptPDF } from './pdfDecrypt';
 
@@ -26,6 +26,11 @@ export interface CropPlan {
   rect: CropRectNorm;
   /** Areas (display space, top-left origin) whose glyphs must be deleted */
   removeTextAreas?: { x0: number; y0: number; x1: number; y1: number }[];
+  /**
+   * Areas whose vector shapes and placed images are deleted as well (signature,
+   * stamp, logo or scan). Display space, top-left origin.
+   */
+  removeInkAreas?: { x0: number; y0: number; x1: number; y1: number }[];
 }
 
 export interface CropOptions {
@@ -44,6 +49,10 @@ export interface CropResult {
   textRunsRemoved: number;
   /** Glyphs that survived inside a removed area – 0 means the wipe verified */
   textLeftBehind: number;
+  /** Painted paths deleted from the file */
+  pathsRemoved: number;
+  /** Placed images deleted from the file */
+  imagesRemoved: number;
   verified: boolean;
 }
 
@@ -239,6 +248,8 @@ export async function cropPDF(file: File, plans: CropPlan[], options: CropOption
   let pagesTouched = 0;
   let textRunsRemoved = 0;
   let textLeftBehind = 0;
+  let pathsRemoved = 0;
+  let imagesRemoved = 0;
 
   for (const plan of plans) {
     const page = pages[plan.pageIndex];
@@ -264,12 +275,14 @@ export async function cropPDF(file: File, plans: CropPlan[], options: CropOption
     // Text pushed outside the crop box is invisible but still inside the file —
     // wipe it so the trimmed header / footer / secret line cannot be recovered.
     const shouldWipeArea = options.wipeCroppedText !== false && !isFullPageRect(plan.rect);
+    // NOTE: the engine expects display-space areas and converts them itself
+    // (it must, because word boxes are display-space too). Converting here
+    // would map them twice and delete nothing.
     const editPlan = {
       pageIndex: plan.pageIndex,
       keepRect: shouldWipeArea ? keep : undefined,
-      selections: pickedAreas.length
-        ? pickedAreas.map((area) => displayRectToUserSpaceFor(geo, area))
-        : undefined,
+      selections: pickedAreas.length ? pickedAreas : undefined,
+      near: pickedAreas.length ? pickedAreas : undefined,
     };
     if (shouldWipeArea || pickedAreas.length) {
       try {
@@ -278,6 +291,23 @@ export async function cropPDF(file: File, plans: CropPlan[], options: CropOption
         textLeftBehind += res.reports.reduce((acc, r) => acc + r.remaining, 0);
       } catch (err) {
         console.warn('Text removal skipped for page', plan.pageIndex + 1, err);
+      }
+    }
+
+    // 1b. Vector shapes and placed images the user explicitly picked
+    const inkAreas = (plan.removeInkAreas ?? []).map((r) => ({
+      x0: Math.min(r.x0, r.x1),
+      y0: Math.min(r.y0, r.y1),
+      x1: Math.max(r.x0, r.x1),
+      y1: Math.max(r.y0, r.y1),
+    }));
+    if (inkAreas.length) {
+      try {
+        const res = removeDrawingsFromPages(doc, [{ pageIndex: plan.pageIndex, areas: inkAreas }]);
+        pathsRemoved += res.removedPaths;
+        imagesRemoved += res.removedXobjects;
+      } catch (err) {
+        console.warn('Graphics removal skipped for page', plan.pageIndex + 1, err);
       }
     }
 
@@ -307,13 +337,23 @@ export async function cropPDF(file: File, plans: CropPlan[], options: CropOption
       pagesTouched,
       textRunsRemoved,
       textLeftBehind,
+      pathsRemoved,
+      imagesRemoved,
       verified: textLeftBehind === 0,
     };
   }
 
   const flattened = await flattenPDF(croppedBytes, options.dpi ?? 150);
   // flattening rasterises everything, so no text can survive at all
-  return { bytes: flattened, pagesTouched, textRunsRemoved, textLeftBehind: 0, verified: true };
+  return {
+    bytes: flattened,
+    pagesTouched,
+    textRunsRemoved,
+    textLeftBehind: 0,
+    pathsRemoved,
+    imagesRemoved,
+    verified: true,
+  };
 }
 
 /** Rasterises every page of a PDF (guarantees the cropped-away content is gone). */

@@ -5,6 +5,7 @@ import 'react-pdf/dist/Page/TextLayer.css';
 import {
   AlertTriangle,
   Check,
+  Copy,
   ChevronLeft,
   ChevronRight,
   Crop,
@@ -14,6 +15,7 @@ import {
   FileText,
   Highlighter,
   Loader2,
+  Layers,
   Lock,
   Maximize2,
   MousePointer2,
@@ -21,6 +23,7 @@ import {
   RotateCcw,
   Scan,
   Scissors,
+  Shapes,
   Sparkles,
   Type,
   UploadCloud,
@@ -31,7 +34,8 @@ import {
 } from 'lucide-react';
 import { cropPDF, clampRect, isFullPageRect } from '../utils/pdfCrop';
 import type { CropRectNorm } from '../utils/pdfCrop';
-import { wordBoxesForDisplay } from '../utils/pdfTextEdit';
+import { wordBoxesForDisplay, repeatedTextAreas, drawingInArea } from '../utils/pdfTextEdit';
+import type { DrawingReport } from '../utils/pdfTextEdit';
 import { formatBytes } from '../utils/pdfProcessor';
 import { PDFPreview } from './PDFPreview';
 import { PDFDocument } from 'pdf-lib';
@@ -44,6 +48,7 @@ interface PdfCropToolProps {
 }
 
 type Mode = 'crop' | 'text';
+type PickKind = 'text' | 'ink' | 'both';
 type DragKind = 'move' | 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'e' | 'w' | 'new' | 'text';
 
 interface TextHit {
@@ -84,6 +89,17 @@ const RATIO_PRESETS: { id: string; label: string; ratio: number | null }[] = [
 ];
 
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+
+/** Size of a page as the user sees it (rotation applied). */
+const displayedSizeOf = (doc: PDFDocument, pageIndex: number) => {
+  const page = doc.getPages()[pageIndex];
+  if (!page) return { width: 1, height: 1 };
+  const box = page.getCropBox();
+  const rotation = ((Math.round(page.getRotation().angle / 90) * 90) % 360 + 360) % 360;
+  return rotation === 90 || rotation === 270
+    ? { width: box.height, height: box.width }
+    : { width: box.width, height: box.height };
+};
 
 /** Finds the tightest box around non-white pixels (auto-trim scanned margins). */
 function detectContentBox(canvas: HTMLCanvasElement): CropRectNorm | null {
@@ -144,6 +160,12 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
   const [rects, setRects] = useState<Record<number, CropRectNorm>>({});
   const [removedText, setRemovedText] = useState<Record<number, number[]>>({});
   const [textByPage, setTextByPage] = useState<Record<number, PageText>>({});
+  /** What a pick removes: glyphs, vector ink/images, or both. */
+  const [pickKind, setPickKind] = useState<PickKind>('text');
+  const [inkByPage, setInkByPage] = useState<Record<number, CropRectNorm[]>>({});
+  /** Regions that repeat on many pages (headers, footers, watermarks, stamps) */
+  const [repeated, setRepeated] = useState<{ rect: { x0: number; y0: number; x1: number; y1: number }; pageCount: number }[]>([]);
+  const [repeatedBusy, setRepeatedBusy] = useState(false);
   const [hideCroppedText, setHideCroppedText] = useState(true);
   const [flatten, setFlatten] = useState(false);
   const [dpi, setDpi] = useState(150);
@@ -160,8 +182,16 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
   const [resultSignature, setResultSignature] = useState<string>('');
   /** Page selected while a result is showing (null = show the result itself) */
   const [targetPage, setTargetPage] = useState<number | null>(null);
-  const [editStats, setEditStats] = useState<{ glyphs: number; leftBehind: number; verified: boolean } | null>(null);
+  const [editStats, setEditStats] = useState<{
+    glyphs: number;
+    leftBehind: number;
+    verified: boolean;
+    paths: number;
+    images: number;
+  } | null>(null);
   const [selectionBox, setSelectionBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  /** what the box currently under the pointer contains (live hint) */
+  const [hoverReport, setHoverReport] = useState<DrawingReport | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const miniRef = useRef<HTMLCanvasElement | null>(null);
@@ -201,8 +231,18 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
       .map((key) => `${key}:${[...(removedText[Number(key)] ?? [])].sort((a, b) => a - b).join('.')}`)
       .filter((entry) => !entry.endsWith(':'))
       .join('|');
-    return `${rectsKey}#${textKey}`;
-  }, [rects, removedText]);
+    const inkKey = Object.keys(inkByPage)
+      .sort((a, b) => Number(a) - Number(b))
+      .map((key) => {
+        const list = inkByPage[Number(key)] ?? [];
+        return `${key}:${list
+          .map((r) => `${r.x.toFixed(4)},${r.y.toFixed(4)},${r.w.toFixed(4)},${r.h.toFixed(4)}`)
+          .join(';')}`;
+      })
+      .filter((entry) => !entry.endsWith(':'))
+      .join('|');
+    return `${rectsKey}#${textKey}#${inkKey}`;
+  }, [rects, removedText, inkByPage]);
 
   const showingResult = Boolean(resultInfo) && targetPage === null;
   const tooLargeForPreview = Boolean(resultInfo) && (resultInfo?.size ?? 0) > 40 * 1024 * 1024;
@@ -255,6 +295,8 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
       setRects({});
       setRemovedText({});
       setTextByPage({});
+      setInkByPage({});
+      setRepeated([]);
       setRatioPreset('free');
     } catch (err) {
       console.error(err);
@@ -560,6 +602,9 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
         toggleTextAtPoint(pointerRef.current.x, pointerRef.current.y);
       } else if (box.w > 0.001 && box.h > 0.001) {
         selectTextInBox(box);
+        if (pickKind !== 'text') {
+          addInkArea(clampRect({ x: box.x, y: box.y, w: box.w, h: box.h }));
+        }
       }
     }
     setSelectionBox(null);
@@ -622,6 +667,108 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
     });
   };
 
+  /** Adds an ink area (fractional page rect) and returns its new index. */
+  const addInkArea = (rect: CropRectNorm) => {
+    if (resultInfo) dismissResult();
+    setInkByPage((prev) => {
+      const list = prev[pageIndex] ?? [];
+      const exists = list.some(
+        (r) =>
+          Math.abs(r.x - rect.x) < 0.004 &&
+          Math.abs(r.y - rect.y) < 0.004 &&
+          Math.abs(r.w - rect.w) < 0.004 &&
+          Math.abs(r.h - rect.h) < 0.004,
+      );
+      if (exists) return prev;
+      return { ...prev, [pageIndex]: [...list, rect] };
+    });
+  };
+
+  const removeInkArea = (index: number) => {
+    setInkByPage((prev) => {
+      const list = [...(prev[pageIndex] ?? [])];
+      list.splice(index, 1);
+      return { ...prev, [pageIndex]: list };
+    });
+  };
+
+  const clearInkSelection = (allPages = false) => {
+    setInkByPage((prev) => {
+      if (allPages) return {};
+      const next = { ...prev };
+      delete next[pageIndex];
+      return next;
+    });
+  };
+
+  /** Finds headers / footers / watermarks that repeat on many pages. */
+  const detectRepeated = async () => {
+    setRepeatedBusy(true);
+    setError(null);
+    try {
+      const loaded = await ensureDoc();
+      if (!loaded) {
+        setError('This document could not be analysed for repeated text.');
+        return;
+      }
+      const found = repeatedTextAreas(loaded.doc, Math.min(3, Math.max(2, Math.ceil(numPages / 3))));
+      setRepeated(found);
+      if (!found.length) setError('No text repeats in the same spot on several pages.');
+    } catch (err) {
+      console.warn(err);
+      setError('Repeated text detection failed for this document.');
+    } finally {
+      setRepeatedBusy(false);
+    }
+  };
+
+  /** Applies a detected repeat band to every page it appears on. */
+  const removeRepeatedEverywhere = async (band: { rect: { x0: number; y0: number; x1: number; y1: number } }) => {
+    const loaded = await ensureDoc();
+    if (!loaded) return;
+    const pages = loaded.doc.getPages().length;
+    const nextText: Record<number, number[]> = { ...removedText };
+    const nextInk: Record<number, CropRectNorm[]> = { ...inkByPage };
+
+    for (let i = 0; i < pages; i++) {
+      const words = wordBoxesForDisplay(loaded.doc, i);
+      const size = displayedSizeOf(loaded.doc, i);
+      const overlapping = words.filter(
+        (word) =>
+          word.rect.x0 < band.rect.x1 &&
+          word.rect.x1 > band.rect.x0 &&
+          word.rect.y0 < band.rect.y1 &&
+          word.rect.y1 > band.rect.y0,
+      );
+      if (!overlapping.length) continue;
+      const existing = textByPage[i]?.hits ?? [];
+      const picked = new Set(nextText[i] ?? []);
+      for (const word of overlapping) {
+        const hit = existing.find(
+          (h) =>
+            Math.abs(h.baseLeft - word.rect.x0) < 0.6 &&
+            Math.abs(h.baseTop - word.rect.y0) < 0.6 &&
+            Math.abs(h.baseWidth - (word.rect.x1 - word.rect.x0)) < 0.6 &&
+            Math.abs(h.baseHeight - (word.rect.y1 - word.rect.y0)) < 0.6,
+        );
+        if (hit) picked.add(hit.index);
+      }
+      if (picked.size) nextText[i] = [...picked].sort((a, b) => a - b);
+      if (pickKind !== 'text') {
+        const area: CropRectNorm = {
+          x: band.rect.x0 / size.width,
+          y: band.rect.y0 / size.height,
+          w: (band.rect.x1 - band.rect.x0) / size.width,
+          h: (band.rect.y1 - band.rect.y0) / size.height,
+        };
+        nextInk[i] = [...(nextInk[i] ?? []), area];
+      }
+    }
+    setRemovedText(nextText);
+    setInkByPage(nextInk);
+    if (resultInfo) dismissResult();
+  };
+
   const clearTextSelection = (allPages = false) => {
     setRemovedText((prev) => {
       if (allPages) return {};
@@ -637,14 +784,27 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
     [removedText],
   );
 
+  const totalInkAreas = useMemo(
+    () => Object.values(inkByPage).reduce((acc, list) => acc + list.length, 0),
+    [inkByPage],
+  );
+
+  const pageInkAreas = inkByPage[pageIndex] ?? [];
+
   const croppedPageCount = useMemo(() => {
     let count = 0;
     for (let i = 0; i < numPages; i++) {
       const rect = rects[i] ?? FULL;
-      if (!isFullPageRect(rect) || (removedText[i]?.length ?? 0) > 0) count++;
+      if (
+        !isFullPageRect(rect) ||
+        (removedText[i]?.length ?? 0) > 0 ||
+        (inkByPage[i]?.length ?? 0) > 0
+      ) {
+        count++;
+      }
     }
     return count;
-  }, [rects, removedText, numPages]);
+  }, [rects, removedText, inkByPage, numPages]);
 
   const runCrop = async () => {
     if (!file || !pdf) return;
@@ -661,7 +821,13 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
           const pageText = textByPage[i];
           const selected = removedText[i] ?? [];
           const isCropped = !isFullPageRect(rect);
-          if (!isCropped && selected.length === 0) return null;
+          const inkAreas = (inkByPage[i] ?? []).map((r) => ({
+            x0: r.x,
+            y0: r.y,
+            x1: r.x + r.w,
+            y1: r.y + r.h,
+          }));
+          if (!isCropped && selected.length === 0 && inkAreas.length === 0) return null;
           // every selected box is handed over as a display-space area; the
           // engine converts it and deletes the glyphs it really contains
           const areas = pageText
@@ -675,12 +841,13 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
                   y1: hit!.baseTop + hit!.baseHeight + 0.5,
                 }))
             : [];
-          return { pageIndex: i, rect, removeTextAreas: areas };
+          return { pageIndex: i, rect, removeTextAreas: areas, removeInkAreas: inkAreas };
         })
         .filter(Boolean) as {
         pageIndex: number;
         rect: CropRectNorm;
         removeTextAreas: { x0: number; y0: number; x1: number; y1: number }[];
+        removeInkAreas: { x0: number; y0: number; x1: number; y1: number }[];
       }[];
 
       const result = await cropPDF(file, plans, { flatten, dpi, wipeCroppedText: hideCroppedText });
@@ -696,11 +863,67 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
         glyphs: result.textRunsRemoved,
         leftBehind: result.textLeftBehind,
         verified: result.verified,
+        paths: result.pathsRemoved,
+        images: result.imagesRemoved,
       });
       confetti({ particleCount: 90, spread: 70, origin: { y: 0.65 } });
     } catch (err) {
       console.error(err);
       setError(err instanceof Error ? err.message : 'Cropping failed. Please try another PDF.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** Merges the result with the pages that were not changed into one file. */
+  const downloadCombined = async () => {
+    if (!resultInfo || !file) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const changed = new Set<number>();
+      for (let i = 0; i < numPages; i++) {
+        const rect = rects[i] ?? FULL;
+        if (!isFullPageRect(rect) || (removedText[i]?.length ?? 0) > 0 || (inkByPage[i]?.length ?? 0) > 0) {
+          changed.add(i);
+        }
+      }
+      const resultBytes = await new Uint8Array(await (await fetch(resultInfo.url)).arrayBuffer());
+      const resultDoc = await PDFDocument.load(resultBytes, { ignoreEncryption: true });
+      const originalDoc = await PDFDocument.load(new Uint8Array(await file.arrayBuffer()), {
+        ignoreEncryption: true,
+      });
+      const out = await PDFDocument.create();
+      const resultCount = resultDoc.getPageCount();
+      const sourceCount = originalDoc.getPageCount();
+      // result pages are in the same order; untouched pages come from the original
+      let nextResult = 0;
+      for (let i = 0; i < sourceCount; i++) {
+        if (changed.has(i) && nextResult < resultCount) {
+          const [copied] = await out.copyPages(resultDoc, [nextResult++]);
+          out.addPage(copied);
+        } else if (!changed.has(i)) {
+          const [copied] = await out.copyPages(originalDoc, [i]);
+          out.addPage(copied);
+        }
+      }
+      while (nextResult < resultCount) {
+        const [copied] = await out.copyPages(resultDoc, [nextResult++]);
+        out.addPage(copied);
+      }
+      const bytes = await out.save();
+      const blob = new Blob([bytes as unknown as BlobPart], { type: 'application/pdf' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = resultInfo.name.replace(/\.[^/.]+$/, '') + '_merged.pdf';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+    } catch (err) {
+      console.warn(err);
+      setError('Could not merge the changed pages with the untouched ones.');
     } finally {
       setBusy(false);
     }
@@ -744,6 +967,35 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
     ];
   }, [rectPx.left, rectPx.top, rectPx.width, rectPx.height]);
 
+  /** Describes what a fractional rect contains (text / shapes / images). */
+  const describeArea = useCallback(
+    (box: { x: number; y: number; w: number; h: number } | null) => {
+      if (!box || box.w < 0.002 || box.h < 0.002) {
+        setHoverReport(null);
+        return;
+      }
+      const loaded = editDocRef.current;
+      if (!loaded) return;
+      try {
+        setHoverReport(
+          drawingInArea(loaded.doc, pageIndex, {
+            x0: box.x * pageSize.width,
+            y0: box.y * pageSize.height,
+            x1: (box.x + box.w) * pageSize.width,
+            y1: (box.y + box.h) * pageSize.height,
+          }),
+        );
+      } catch {
+        setHoverReport(null);
+      }
+    },
+    [pageIndex, pageSize.width, pageSize.height],
+  );
+
+  useEffect(() => {
+    describeArea(selectionBox);
+  }, [selectionBox, describeArea]);
+
   /* ---------------- live cropped preview ---------------- */
   useEffect(() => {
     const src = canvasRef.current;
@@ -767,11 +1019,32 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(src, sx, sy, sw, sh, 0, 0, mini.width, mini.height);
 
+    // px -> minimap px factors (same for ink and text overlays)
+    const kx = mini.width / sw;
+    const ky = mini.height / sh;
+
+    // paint the picked ink areas (stamps, signatures, images)
+    const inkList = inkByPage[pageIndex] ?? [];
+    if (inkList.length) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(244,63,94,0.18)';
+      ctx.strokeStyle = 'rgba(244,63,94,0.85)';
+      ctx.lineWidth = Math.max(1, mini.width / 200) * 1.2;
+      ctx.setLineDash([4, 3]);
+      for (const area of inkList) {
+        const l = (area.x * pageSize.width - currentRect.x * pageSize.width) * kx;
+        const t = (area.y * pageSize.height - currentRect.y * pageSize.height) * ky;
+        const w = area.w * pageSize.width * kx;
+        const h = area.h * pageSize.height * ky;
+        ctx.fillRect(l, t, w, h);
+        ctx.strokeRect(l, t, w, h);
+      }
+      ctx.restore();
+    }
+
     // paint the text runs that are going to be deleted
     const selected = removedText[pageIndex] ?? [];
     if (selected.length) {
-      const kx = mini.width / sw;
-      const ky = mini.height / sh;
       ctx.fillStyle = '#ffffff';
       for (const index of selected) {
         const hit = pageHits.find((h) => h.index === index);
@@ -784,7 +1057,7 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentRect, pageSize, pageIndex, renderScale, removedText, rendering]);
+  }, [currentRect, pageSize, pageIndex, renderScale, removedText, inkByPage, rendering]);
 
   /* ---------------- render ---------------- */
   return (
@@ -962,6 +1235,77 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
             </span>
           </label>
 
+          {/* what a pick removes */}
+          <div>
+            <span className={label}>Pick removes</span>
+            <div className={`grid grid-cols-3 gap-1 p-1 rounded-xl ${dark ? 'bg-white/[0.04]' : 'bg-slate-100'}`}>
+              {[
+                { id: 'text' as PickKind, label: 'Text', icon: Type },
+                { id: 'ink' as PickKind, label: 'Images', icon: Shapes },
+                { id: 'both' as PickKind, label: 'Both', icon: Eraser },
+              ].map(({ id, label: text, icon: Icon }) => (
+                <button
+                  key={id}
+                  onClick={() => setPickKind(id)}
+                  className={`py-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition ${
+                    pickKind === id
+                      ? dark
+                        ? 'bg-rose-500/20 text-rose-300'
+                        : 'bg-white text-rose-600 shadow'
+                      : dark
+                      ? 'text-slate-400 hover:text-slate-200'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  <Icon className="w-3 h-3" /> {text}
+                </button>
+              ))}
+            </div>
+            <p className={`mt-1 text-[10px] leading-snug ${muted}`}>
+              “Images” also erases vector shapes, stamps, signatures and scans inside the box — not just the
+              letters.
+            </p>
+          </div>
+
+          {/* repeated headers / footers */}
+          <button
+            onClick={detectRepeated}
+            disabled={!pdf || repeatedBusy || numPages < 2}
+            className={`w-full py-2 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 border transition disabled:opacity-40 ${
+              dark
+                ? 'border-white/[0.1] text-slate-200 hover:bg-white/[0.06]'
+                : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            {repeatedBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Copy className="w-3.5 h-3.5 text-rose-500" />}
+            Find repeated headers
+          </button>
+          {repeated.length > 0 && (
+            <div className={`rounded-xl border p-2.5 space-y-1.5 ${dark ? 'border-white/[0.08]' : 'border-slate-200 bg-white'}`}>
+              <span className={`text-[10px] font-bold uppercase tracking-wider ${muted}`}>
+                {repeated.length} repeating region{repeated.length === 1 ? '' : 's'}
+              </span>
+              {repeated.slice(0, 6).map((band, index) => (
+                <button
+                  key={index}
+                  onClick={() => removeRepeatedEverywhere(band)}
+                  className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-[11px] font-bold border transition ${
+                    dark
+                      ? 'border-white/[0.08] text-slate-200 hover:border-rose-400/60 hover:bg-rose-500/10'
+                      : 'border-slate-200 text-slate-700 hover:border-rose-300 hover:bg-rose-50'
+                  }`}
+                  title="Remove this text on every page it appears"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Scissors className="w-3 h-3 text-rose-500" />
+                    {band.rect.y0 < 80 ? 'Top band' : 'Repeating text'} · {band.pageCount} pages
+                  </span>
+                  <span className={muted}>remove</span>
+                </button>
+              ))}
+            </div>
+          )}
+
           <div
             className={`rounded-xl border p-3 space-y-2 ${
               dark ? 'bg-white/[0.03] border-white/[0.08]' : 'bg-rose-50/50 border-rose-100'
@@ -974,9 +1318,30 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
               </span>
             </div>
             <div className="flex items-center justify-between text-[11px] font-mono">
-              <span className={muted}>Selected in document</span>
-              <span className={`font-bold ${heading}`}>{totalSelectedText} runs</span>
+              <span className={muted}>Picked ink areas</span>
+              <span className={`font-bold ${heading}`}>
+                {pageInkAreas.length} here · {totalInkAreas} total
+              </span>
             </div>
+            {pageInkAreas.length > 0 && (
+              <div className="flex flex-wrap gap-1 pt-0.5">
+                {pageInkAreas.map((area, index) => (
+                  <button
+                    key={index}
+                    onClick={() => removeInkArea(index)}
+                    className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold border flex items-center gap-1 ${
+                      dark
+                        ? 'border-rose-500/40 text-rose-300 hover:bg-rose-500/15'
+                        : 'border-rose-200 text-rose-600 hover:bg-rose-50'
+                    }`}
+                    title="Remove this area from the selection"
+                  >
+                    {Math.round(area.w * 100)}×{Math.round(area.h * 100)}%
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="flex gap-2 pt-1">
               <button
                 onClick={() => clearTextSelection(false)}
@@ -997,6 +1362,28 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
                 Clear all
               </button>
             </div>
+            {(pageInkAreas.length > 0 || totalInkAreas > 0) && (
+              <div className="flex gap-2">
+                <button
+                  onClick={() => clearInkSelection(false)}
+                  disabled={!pageInkAreas.length}
+                  className={`flex-1 py-1.5 rounded-lg text-[11px] font-bold border transition disabled:opacity-40 ${
+                    dark ? 'border-white/[0.1] text-slate-200' : 'border-slate-200 text-slate-700 bg-white'
+                  }`}
+                >
+                  Clear ink (page)
+                </button>
+                <button
+                  onClick={() => clearInkSelection(true)}
+                  disabled={!totalInkAreas}
+                  className={`flex-1 py-1.5 rounded-lg text-[11px] font-bold border transition disabled:opacity-40 ${
+                    dark ? 'border-white/[0.1] text-slate-200' : 'border-slate-200 text-slate-700 bg-white'
+                  }`}
+                >
+                  Clear ink (all)
+                </button>
+              </div>
+            )}
           </div>
         </div>
 
@@ -1054,6 +1441,18 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
                   className="flex-1 py-3.5 rounded-xl font-bold text-white flex items-center justify-center gap-2 bg-gradient-to-r from-emerald-600 to-teal-500 shadow-lg shadow-emerald-900/30 hover:brightness-110 transition"
                 >
                   <Download className="w-4 h-4" /> Download PDF
+                </button>
+                <button
+                  onClick={downloadCombined}
+                  title="Merge the cropped pages with the untouched ones"
+                  disabled={busy}
+                  className={`px-3.5 rounded-xl border transition disabled:opacity-40 ${
+                    dark
+                      ? 'border-white/[0.12] text-slate-300 hover:bg-white/[0.06]'
+                      : 'border-slate-200 text-slate-600 hover:bg-slate-50 bg-white'
+                  }`}
+                >
+                  <Layers className="w-4 h-4" />
                 </button>
                 <button
                   onClick={dismissResult}
@@ -1280,8 +1679,10 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
                     <span>
                       {editStats.verified ? (
                         <>
-                          Verified: {editStats.glyphs} character{editStats.glyphs === 1 ? '' : 's'} deleted from the
-                          file — 0 remain in the removed areas. Nothing is left to copy or search.
+                          Verified: {editStats.glyphs} character{editStats.glyphs === 1 ? '' : 's'}
+                          {editStats.paths > 0 && `, ${editStats.paths} shape${editStats.paths === 1 ? '' : 's'}`}
+                          {editStats.images > 0 && `, ${editStats.images} image${editStats.images === 1 ? '' : 's'}`}{' '}
+                          deleted from the file — 0 remain in the removed areas. Nothing is left to copy or search.
                         </>
                       ) : (
                         <>
@@ -1322,7 +1723,12 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
                       </>
                     ) : (
                       <>
-                        <MousePointer2 className="w-3.5 h-3.5 text-rose-500" /> Tap words or drag across lines to delete
+                        <MousePointer2 className="w-3.5 h-3.5 text-rose-500" />{' '}
+                        {pickKind === 'text'
+                          ? 'Tap words or drag across lines to delete'
+                          : pickKind === 'ink'
+                          ? 'Box a signature, stamp or image to erase it completely'
+                          : 'Tap words or box any ink — text, shapes and images go'}
                       </>
                     )}
                   </span>
@@ -1464,6 +1870,30 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
                             </button>
                           );
                         })}
+                        {/* picked ink areas (stamps, signatures, images) */}
+                        {pageInkAreas.map((area, index) => (
+                          <div
+                            key={index}
+                            className="absolute border-2 border-dashed border-rose-500/90 bg-rose-500/15 flex items-start justify-end"
+                            style={{
+                              left: area.x * pageSize.width,
+                              top: area.y * pageSize.height,
+                              width: area.w * pageSize.width,
+                              height: area.h * pageSize.height,
+                            }}
+                          >
+                            <button
+                              onPointerDown={(e) => {
+                                e.stopPropagation();
+                                removeInkArea(index);
+                              }}
+                              title="Remove this ink area"
+                              className="m-0.5 p-0.5 rounded bg-rose-600 text-white hover:bg-rose-500"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ))}
                         {/* remember the chosen crop area as a helper boundary */}
                         {!isFullPageRect(currentRect) && (
                           <div
@@ -1509,7 +1939,16 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
                       </span>
                     )}
                   </span>
-                  <span>{croppedPageCount} of {numPages} pages will change</span>
+                  {hoverReport && hoverReport.total > 0 ? (
+                    <span className="flex items-center gap-2">
+                      <Shapes className="w-3.5 h-3.5 text-rose-500" />
+                      in box: {hoverReport.glyphs} char · {hoverReport.paths} shape
+                      {hoverReport.paths === 1 ? '' : 's'} · {hoverReport.xobjects} image
+                      {hoverReport.xobjects === 1 ? '' : 's'}
+                    </span>
+                  ) : (
+                    <span>{croppedPageCount} of {numPages} pages will change</span>
+                  )}
                 </div>
               </div>
 

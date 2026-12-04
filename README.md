@@ -11,7 +11,7 @@ A modern, lightning-fast, and 100% private PDF utility suite built with React, V
 - **Watermark PDF**: Add custom text watermarks with custom opacity, color, angle, and size.
 - **Page Numbers**: Add clean page numbering (Page X of Y, X / Y) to any location.
 - **Organize & Delete Pages**: Visual page selector to remove unwanted pages and reorder.
-- **Crop PDF + Erase Text**: Drag a crop box on any page (or auto-trim white margins) and the cropped-away text is deleted from the PDF itself instead of being hidden. A **Pick text** mode lets you tap or drag over any words, stamps or signatures to remove them from the file, plus optional flattening for maximum privacy.
+- **Crop PDF + Erase Text & Ink**: Drag a crop box on any page (or auto-trim white margins) and the cropped-away text is deleted from the PDF itself instead of being hidden. The **Pick** mode works at glyph level — tap a word, box a line — and can erase vector shapes, stamps, signatures and placed images too, not just the letters. It also finds text that repeats on many pages (headers, footers, watermarks) so you can strip it everywhere in one click, merges cropped pages back with the untouched ones, and verifies after every edit that nothing was left behind. Optional flattening for maximum privacy.
 - **Sign PDF**: Draw digital signature with canvas and stamp anywhere on your document.
 - **Extract Text**: Extract readable text from PDF documents for notes and copying.
 

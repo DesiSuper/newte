@@ -8,7 +8,8 @@ viewer would extract from the output file.
 ```bash
 node scripts/text-edit-tests/tests-text.mjs    # engine: crop wipe, TJ kerning, multi-stream, rotation, Standard-14, quotes
 node scripts/text-edit-tests/tests-words.mjs   # word grouping: clicks, drags, rotated pages, small type
-node scripts/text-edit-tests/tests-crop.mjs    # end-to-end cropPDF(): pick + crop + flatten, page geometry
+node scripts/text-edit-tests/tests-crop.mjs    # end-to-end cropPDF(): pick + crop + ink + repeated bands + flatten
+node scripts/text-edit-tests/tests-ink.mjs     # vector shapes, placed images, hidden layers, repeated headers
 node scripts/text-edit-tests/tests-ui.mjs      # SSR smoke test of the crop component
 ```
 
@@ -23,4 +24,6 @@ The important guarantees they lock in:
 * text outside a crop box is gone from the file, not merely clipped;
 * rotated pages, multiple/inherited content streams and fonts without
   `/Widths` all behave the same as plain pages;
-* every edit is re-parsed afterwards and reports `remaining === 0`.
+* every edit is re-parsed afterwards and reports `remaining === 0`;
+* picked vector shapes / images are deleted from the content stream, and the
+  hidden (white-on-white) background layer is only touched on request.
