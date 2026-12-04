@@ -131,27 +131,34 @@ const subtle = (): SubtleCrypto => {
   return c.subtle;
 };
 
+/** Copies into a fresh ArrayBuffer so WebCrypto's BufferSource typing is satisfied. */
+function toBuffer(data: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(new ArrayBuffer(data.byteLength));
+  copy.set(data);
+  return copy.buffer;
+}
+
 async function sha(alg: 'SHA-256' | 'SHA-384' | 'SHA-512', data: Uint8Array): Promise<Uint8Array> {
-  return new Uint8Array(await subtle().digest(alg, data));
+  return new Uint8Array(await subtle().digest(alg, toBuffer(data)));
 }
 
 /** AES-CBC decrypt WITHOUT padding handling (length must be a multiple of 16). */
 async function aesCbcDecryptRaw(keyBytes: Uint8Array, iv: Uint8Array, ct: Uint8Array): Promise<Uint8Array> {
   if (ct.length === 0) return new Uint8Array(0);
-  const key = await subtle().importKey('raw', keyBytes, 'AES-CBC', false, ['encrypt', 'decrypt']);
+  const key = await subtle().importKey('raw', toBuffer(keyBytes), 'AES-CBC', false, ['encrypt', 'decrypt']);
   const last = ct.slice(ct.length - 16);
   // build a valid trailing padding block so WebCrypto's PKCS#7 check passes
   const padEnc = new Uint8Array(
-    await subtle().encrypt({ name: 'AES-CBC', iv: last }, key, new Uint8Array(16).fill(16))
+    await subtle().encrypt({ name: 'AES-CBC', iv: toBuffer(last) }, key, toBuffer(new Uint8Array(16).fill(16)))
   ).slice(0, 16);
   const full = concat(ct, padEnc);
-  return new Uint8Array(await subtle().decrypt({ name: 'AES-CBC', iv }, key, full));
+  return new Uint8Array(await subtle().decrypt({ name: 'AES-CBC', iv: toBuffer(iv) }, key, toBuffer(full)));
 }
 
 /** AES-CBC encrypt WITHOUT padding (length multiple of 16). */
 async function aesCbcEncryptRaw(keyBytes: Uint8Array, iv: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
-  const key = await subtle().importKey('raw', keyBytes, 'AES-CBC', false, ['encrypt']);
-  const out = new Uint8Array(await subtle().encrypt({ name: 'AES-CBC', iv }, key, data));
+  const key = await subtle().importKey('raw', toBuffer(keyBytes), 'AES-CBC', false, ['encrypt']);
+  const out = new Uint8Array(await subtle().encrypt({ name: 'AES-CBC', iv: toBuffer(iv) }, key, toBuffer(data)));
   return out.slice(0, data.length);
 }
 
@@ -733,7 +740,7 @@ async function decryptNode(h: Handler, node: Node, n: number, g: number): Promis
 async function inflate(data: Uint8Array): Promise<Uint8Array> {
   const DS = (globalThis as any).DecompressionStream;
   if (!DS) throw new Error('This browser does not support DecompressionStream; please update your browser.');
-  const stream = new Blob([data]).stream().pipeThrough(new DS('deflate'));
+  const stream = new Blob([toBuffer(data)]).stream().pipeThrough(new DS('deflate'));
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 

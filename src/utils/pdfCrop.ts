@@ -5,7 +5,8 @@
  */
 import { PDFDocument, PDFName, PDFArray, PDFRef, PDFStream, PDFNumber, degrees } from 'pdf-lib';
 import { pdfjs } from 'react-pdf';
-import { removeTextFromPage } from './pdfTextRemoval';
+import { removeTextFromPages } from './pdfTextEdit';
+import type { PdfRect } from './pdfTextEdit';
 import { decryptPDF } from './pdfDecrypt';
 
 export interface CropRectNorm {
@@ -23,10 +24,8 @@ export interface CropPlan {
   pageIndex: number;
   /** Crop rectangle expressed with a top-left origin (what the user drags) */
   rect: CropRectNorm;
-  /** Baseline origins (PDF user space) of text runs to delete permanently */
-  removeTextOrigins?: { x: number; y: number }[];
-  /** Boxes (PDF user space) of text runs to delete permanently */
-  removeTextRects?: { x0: number; y0: number; x1: number; y1: number }[];
+  /** Areas (display space, top-left origin) whose glyphs must be deleted */
+  removeTextAreas?: { x0: number; y0: number; x1: number; y1: number }[];
 }
 
 export interface CropOptions {
@@ -41,7 +40,11 @@ export interface CropOptions {
 export interface CropResult {
   bytes: Uint8Array;
   pagesTouched: number;
+  /** Glyphs deleted from the file (not merely clipped) */
   textRunsRemoved: number;
+  /** Glyphs that survived inside a removed area – 0 means the wipe verified */
+  textLeftBehind: number;
+  verified: boolean;
 }
 
 const normRotation = (angle: number) => ((Math.round(angle / 90) * 90) % 360 + 360) % 360;
@@ -106,6 +109,33 @@ function displayRectToPageRect(geo: PageGeometry, rect: CropRectNorm) {
     width: uw,
     height: uh,
   };
+}
+
+/** Maps a display-space rect (top-left origin) to PDF user space. */
+function displayRectToUserSpaceFor(
+  geo: PageGeometry,
+  rect: { x0: number; y0: number; x1: number; y1: number },
+): PdfRect {
+  const x0 = Math.min(rect.x0, rect.x1);
+  const y0 = Math.min(rect.y0, rect.y1);
+  const x1 = Math.max(rect.x0, rect.x1);
+  const y1 = Math.max(rect.y0, rect.y1);
+  const { box, rotation, displayWidth, displayHeight } = geo;
+  const px = x0;
+  const pw = x1 - x0;
+  const ph = y1 - y0;
+
+  if (rotation === 90) {
+    return { x0: y0, y0: px, x1: y1, y1: px + pw };
+  }
+  if (rotation === 180) {
+    return { x0: box.width - (px + pw), y0, x1: box.width - px, y1: y0 + ph };
+  }
+  if (rotation === 270) {
+    return { x0: box.height - y1, y0: box.width - (px + pw), x1: box.height - y0, y1: box.width - px };
+  }
+  const uy = displayHeight - y0 - ph;
+  return { x0: px, y0: uy, x1: px + pw, y1: uy + ph };
 }
 
 /** Translates and clips the page annotations so they stay glued to the content. */
@@ -208,6 +238,7 @@ export async function cropPDF(file: File, plans: CropPlan[], options: CropOption
   const pages = doc.getPages();
   let pagesTouched = 0;
   let textRunsRemoved = 0;
+  let textLeftBehind = 0;
 
   for (const plan of plans) {
     const page = pages[plan.pageIndex];
@@ -222,30 +253,29 @@ export async function cropPDF(file: File, plans: CropPlan[], options: CropOption
       y1: target.y + target.height,
     };
 
-    // 1. Permanent text removal (done in the original page space)
-    const origins = plan.removeTextOrigins ?? [];
-    const pickedRects = plan.removeTextRects ?? [];
+    // 1. Permanent text removal, expressed in *displayed* page coordinates so
+    //    rotated pages behave exactly like the preview.
+    const pickedAreas: PdfRect[] = (plan.removeTextAreas ?? []).map((r) => ({
+      x0: Math.min(r.x0, r.x1),
+      y0: Math.min(r.y0, r.y1),
+      x1: Math.max(r.x0, r.x1),
+      y1: Math.max(r.y0, r.y1),
+    }));
     // Text pushed outside the crop box is invisible but still inside the file —
     // wipe it so the trimmed header / footer / secret line cannot be recovered.
     const shouldWipeArea = options.wipeCroppedText !== false && !isFullPageRect(plan.rect);
-    if (origins.length || pickedRects.length || shouldWipeArea) {
+    const editPlan = {
+      pageIndex: plan.pageIndex,
+      keepRect: shouldWipeArea ? keep : undefined,
+      selections: pickedAreas.length
+        ? pickedAreas.map((area) => displayRectToUserSpaceFor(geo, area))
+        : undefined,
+    };
+    if (shouldWipeArea || pickedAreas.length) {
       try {
-        if (shouldWipeArea) {
-          const res = removeTextFromPage(doc, page, {
-            origins,
-            rects: [keep],
-            outside: true,
-            tolerance: 1.6,
-          });
-          textRunsRemoved += res.removed;
-        } else if (origins.length || pickedRects.length) {
-          const res = removeTextFromPage(doc, page, {
-            origins,
-            rects: pickedRects,
-            tolerance: 1.6,
-          });
-          textRunsRemoved += res.removed;
-        }
+        const res = await removeTextFromPages(doc, [editPlan]);
+        textRunsRemoved += res.totalGlyphs;
+        textLeftBehind += res.reports.reduce((acc, r) => acc + r.remaining, 0);
       } catch (err) {
         console.warn('Text removal skipped for page', plan.pageIndex + 1, err);
       }
@@ -272,11 +302,18 @@ export async function cropPDF(file: File, plans: CropPlan[], options: CropOption
 
   const croppedBytes = await doc.save();
   if (!options.flatten) {
-    return { bytes: croppedBytes, pagesTouched, textRunsRemoved };
+    return {
+      bytes: croppedBytes,
+      pagesTouched,
+      textRunsRemoved,
+      textLeftBehind,
+      verified: textLeftBehind === 0,
+    };
   }
 
   const flattened = await flattenPDF(croppedBytes, options.dpi ?? 150);
-  return { bytes: flattened, pagesTouched, textRunsRemoved };
+  // flattening rasterises everything, so no text can survive at all
+  return { bytes: flattened, pagesTouched, textRunsRemoved, textLeftBehind: 0, verified: true };
 }
 
 /** Rasterises every page of a PDF (guarantees the cropped-away content is gone). */

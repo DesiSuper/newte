@@ -3,6 +3,7 @@ import { pdfjs } from 'react-pdf';
 import 'react-pdf/dist/Page/AnnotationLayer.css';
 import 'react-pdf/dist/Page/TextLayer.css';
 import {
+  AlertTriangle,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -30,8 +31,10 @@ import {
 } from 'lucide-react';
 import { cropPDF, clampRect, isFullPageRect } from '../utils/pdfCrop';
 import type { CropRectNorm } from '../utils/pdfCrop';
+import { wordBoxesForDisplay } from '../utils/pdfTextEdit';
 import { formatBytes } from '../utils/pdfProcessor';
 import { PDFPreview } from './PDFPreview';
+import { PDFDocument } from 'pdf-lib';
 import confetti from 'canvas-confetti';
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString();
@@ -44,20 +47,18 @@ type Mode = 'crop' | 'text';
 type DragKind = 'move' | 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'e' | 'w' | 'new' | 'text';
 
 interface TextHit {
+  /** index inside the page's glyph list (stable between renders) */
   index: number;
+  /** content-stream run + baseline group this glyph belongs to */
+  run: number;
+  line: number;
+  /** box in CSS pixels (current render scale) – used for hit-testing only */
+  px: { left: number; top: number; right: number; bottom: number };
+  /** glyph characters that share one visual box */
   str: string;
-  /** Axis-aligned box in CSS pixels relative to the rendered page */
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-  /** Baseline origin in PDF user space (used for permanent deletion) */
-  originX: number;
-  originY: number;
-  /** Run size in PDF user space, used for fallback matching */
-  originWidth: number;
-  originHeight: number;
-  /** Top-left corner of the run at scale 1 (multiply by the current render scale) */
+  /** box in PDF user space (what the editor deletes) */
+  userRect: { x0: number; y0: number; x1: number; y1: number };
+  /** box in displayed page space, scale 1 (top-left origin) */
   baseLeft: number;
   baseTop: number;
   baseWidth: number;
@@ -159,6 +160,7 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
   const [resultSignature, setResultSignature] = useState<string>('');
   /** Page selected while a result is showing (null = show the result itself) */
   const [targetPage, setTargetPage] = useState<number | null>(null);
+  const [editStats, setEditStats] = useState<{ glyphs: number; leftBehind: number; verified: boolean } | null>(null);
   const [selectionBox, setSelectionBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -172,7 +174,11 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
     origin: CropRectNorm;
     pageRect: DOMRect;
   } | null>(null);
+  /** last pointer position, so a click without drag can pick a word */
+  const pointerRef = useRef<{ x: number; y: number } | null>(null);
   const resultUrlRef = useRef<string | null>(null);
+  /** pdf-lib document kept in memory so "pick text" can measure real glyphs */
+  const editDocRef = useRef<{ key: string; doc: PDFDocument } | null>(null);
 
   const currentRect = rects[pageIndex] ?? FULL;
 
@@ -268,6 +274,30 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
     };
   }, []);
 
+  /** Lazily parses the current file with pdf-lib (so glyph metrics are exact). */
+  const ensureDoc = useCallback(async (): Promise<{ key: string; doc: PDFDocument } | null> => {
+    if (!file) return null;
+    const key = `${file.name}:${file.size}:${file.lastModified}`;
+    if (editDocRef.current?.key === key) return editDocRef.current;
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let doc: PDFDocument;
+      try {
+        doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+      } catch {
+        const { decryptPDF } = await import('../utils/pdfDecrypt');
+        const decrypted = await decryptPDF(bytes, '');
+        if (!decrypted) return null;
+        doc = await PDFDocument.load(decrypted, { ignoreEncryption: true });
+      }
+      editDocRef.current = { key, doc };
+      return editDocRef.current;
+    } catch (err) {
+      console.warn('text analysis failed', err);
+      return null;
+    }
+  }, [file]);
+
   /* ---------------- render current page ---------------- */
   useEffect(() => {
     let cancelled = false;
@@ -302,47 +332,68 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
         setRenderScale(scale);
 
         if (!textByPage[pageIndex]) {
-          const textContent = await page.getTextContent();
+          const loaded = await ensureDoc();
           if (cancelled) return;
-          const hits: TextHit[] = [];
-          let charCount = 0;
-          for (let i = 0; i < textContent.items.length; i++) {
-            const item = textContent.items[i] as any;
-            if (typeof item.str !== 'string' || !item.str.trim()) continue;
-            const tx = pdfjs.Util.transform(viewport.transform, item.transform);
-            const fontHeight = Math.hypot(tx[2], tx[3]) || item.height || 10;
-            const runWidth = (item.width || 0) * viewport.scale;
-            const corners: [number, number][] = [
-              [0, -0.28 * fontHeight],
-              [runWidth, -0.28 * fontHeight],
-              [0, 0.82 * fontHeight],
-              [runWidth, 0.82 * fontHeight],
-            ].map(([x, y]) => [tx[0] * x + tx[2] * y + tx[4], tx[1] * x + tx[3] * y + tx[5]]);
-            const xs = corners.map((c) => c[0]);
-            const ys = corners.map((c) => c[1]);
-            const left = Math.min(...xs);
-            const top = Math.min(...ys);
-            const width = Math.max(2, Math.max(...xs) - left);
-            const height = Math.max(2, Math.max(...ys) - top);
-            hits.push({
-              index: i,
-              str: item.str,
-              left,
-              top,
-              width,
-              height,
-              baseLeft: left / scale,
-              baseTop: top / scale,
-              baseWidth: width / scale,
-              baseHeight: height / scale,
-              originX: item.transform[4],
-              originY: item.transform[5],
-              originWidth: Math.abs(item.width || 0),
-              originHeight: Math.hypot(item.transform[2], item.transform[3]) || item.height || 10,
-            });
-            charCount += item.str.length;
+          const boxes = loaded ? wordBoxesForDisplay(loaded.doc, pageIndex) : [];
+          const hits: TextHit[] = boxes.map((box, index) => ({
+            index,
+            run: box.run,
+            line: box.line,
+            str: '',
+            px: { left: 0, top: 0, right: 0, bottom: 0 },
+            userRect: box.userRect,
+            baseLeft: box.rect.x0,
+            baseTop: box.rect.y0,
+            baseWidth: Math.max(0.5, box.rect.x1 - box.rect.x0),
+            baseHeight: Math.max(0.5, box.rect.y1 - box.rect.y0),
+          }));
+
+          // Recover readable labels with pdf.js (the content stream only knows
+          // font codes). pdf.js boxes and glyph boxes share the displayed page
+          // coordinate system, so word centres match reliably.
+          const labels: string[] = new Array(hits.length).fill('');
+          let fallbackChars = 0;
+          try {
+            const content = await page.getTextContent();
+            if (cancelled) return;
+            const targets = hits.map((hit) => ({
+              cx: (hit.baseLeft + hit.baseWidth / 2) * scale,
+              cy: (hit.baseTop + hit.baseHeight / 2) * scale,
+            }));
+            for (const item of content.items as any[]) {
+              if (typeof item.str !== 'string') continue;
+              fallbackChars += item.str.length;
+              const tx = pdfjs.Util.transform(viewport.transform, item.transform);
+              const width = Math.max(1, (item.width || 0) * scale);
+              const height = Math.max(1, Math.hypot(tx[2], tx[3]) || 10);
+              const left = tx[4];
+              const top = tx[5] - height * 0.82;
+              for (let i = 0; i < targets.length; i++) {
+                const inside =
+                  targets[i].cx >= left && targets[i].cx <= left + width &&
+                  targets[i].cy >= top && targets[i].cy <= top + height;
+                if (inside) labels[i] += item.str;
+              }
+            }
+          } catch {
+            /* labels are cosmetic – picking still works without them */
           }
-          setTextByPage((prev) => ({ ...prev, [pageIndex]: { hits, charCount } }));
+
+          for (const hit of hits) {
+            hit.px = {
+              left: hit.baseLeft * scale,
+              top: hit.baseTop * scale,
+              right: (hit.baseLeft + hit.baseWidth) * scale,
+              bottom: (hit.baseTop + hit.baseHeight) * scale,
+            };
+            hit.str = (labels[hit.index] ?? '').trim();
+          }
+
+          setTextByPage((prev) => ({
+            ...prev,
+            [pageIndex]: { hits, charCount: fallbackChars || hits.length },
+          }));
+          if (!loaded) setError('Text could not be analysed for this page — cropping still works.');
         }
       } catch (err) {
         console.error('render error', err);
@@ -430,6 +481,7 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
       setSelectionBox({ x: nx, y: ny, w: 0, h: 0 });
     }
     if (kind === 'text') {
+      pointerRef.current = { x: e.clientX - pageRect.left, y: e.clientY - pageRect.top };
       const nx = clamp01((e.clientX - pageRect.left) / pageRect.width);
       const ny = clamp01((e.clientY - pageRect.top) / pageRect.height);
       setSelectionBox({ x: nx, y: ny, w: 0, h: 0 });
@@ -443,6 +495,9 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
     const dy = (e.clientY - drag.startY) / drag.pageRect.height;
 
     if (drag.kind === 'text' || drag.kind === 'new') {
+      if (drag.kind === 'text') {
+        pointerRef.current = { x: e.clientX - drag.pageRect.left, y: e.clientY - drag.pageRect.top };
+      }
       const nx = clamp01((e.clientX - drag.pageRect.left) / drag.pageRect.width);
       const ny = clamp01((e.clientY - drag.pageRect.top) / drag.pageRect.height);
       const sx = (drag.startX - drag.pageRect.left) / drag.pageRect.width;
@@ -494,12 +549,17 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
     if (!drag) return;
     const box = selectionBox;
     if (box && (drag.kind === 'new' || drag.kind === 'text')) {
-      if (box.w > 0.01 && box.h > 0.01) {
-        if (drag.kind === 'new') {
+      const tiny = box.w * pageSize.width < 3 && box.h * pageSize.height < 3;
+      if (drag.kind === 'new') {
+        if (box.w > 0.01 && box.h > 0.01) {
           setRectForCurrent(clampRect({ x: box.x, y: box.y, w: box.w, h: box.h }));
-        } else {
-          selectTextInBox(box);
         }
+      } else if (tiny && pointerRef.current) {
+        // A simple click picks the word under the pointer, so users never have
+        // to draw a perfect rectangle around a word.
+        toggleTextAtPoint(pointerRef.current.x, pointerRef.current.y);
+      } else if (box.w > 0.001 && box.h > 0.001) {
+        selectTextInBox(box);
       }
     }
     setSelectionBox(null);
@@ -511,19 +571,41 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
     const py0 = box.y * pageSize.height;
     const px1 = px0 + box.w * pageSize.width;
     const py1 = py0 + box.h * pageSize.height;
-    const hits = pageHits.filter((hit) => {
-      const l = hit.baseLeft * renderScale;
-      const t = hit.baseTop * renderScale;
-      const r = l + hit.baseWidth * renderScale;
-      const b = t + hit.baseHeight * renderScale;
-      return l < px1 && r > px0 && t < py1 && b > py0;
-    });
+    const hits = pageHits.filter(
+      (hit) => hit.px.left < px1 && hit.px.right > px0 && hit.px.top < py1 && hit.px.bottom > py0,
+    );
     if (!hits.length) return;
     setRemovedText((prev) => {
       const current = new Set(prev[pageIndex] ?? []);
       hits.forEach((h) => current.add(h.index));
       return { ...prev, [pageIndex]: Array.from(current).sort((a, b) => a - b) };
     });
+  };
+
+  /** Picks the word whose box contains (or is closest to) a point in CSS px. */
+  const toggleTextAtPoint = (px: number, py: number) => {
+    if (!pageHits.length) return;
+    const exact = pageHits.find(
+      (hit) => px >= hit.px.left && px <= hit.px.right && py >= hit.px.top && py <= hit.px.bottom,
+    );
+    if (exact) {
+      toggleTextHit(exact.index);
+      return;
+    }
+    // The padded boxes already overlap between words, so a small miss still
+    // lands on the nearest word instead of doing nothing.
+    let best = -1;
+    let bestDistance = Infinity;
+    pageHits.forEach((hit) => {
+      const dx = Math.max(hit.px.left - px, 0, px - hit.px.right);
+      const dy = Math.max(hit.px.top - py, 0, py - hit.px.bottom);
+      const distance = Math.hypot(dx, dy);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = hit.index;
+      }
+    });
+    if (best >= 0 && bestDistance < 12) toggleTextHit(best);
   };
 
   const toggleTextHit = (index: number) => {
@@ -576,38 +658,25 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
           const selected = removedText[i] ?? [];
           const isCropped = !isFullPageRect(rect);
           if (!isCropped && selected.length === 0) return null;
-          const origins = pageText
+          // every selected box is handed over as a display-space area; the
+          // engine converts it and deletes the glyphs it really contains
+          const areas = pageText
             ? selected
                 .map((index) => pageText.hits.find((hit) => hit.index === index))
                 .filter(Boolean)
-                .map((hit) => ({ x: hit!.originX, y: hit!.originY }))
+                .map((hit) => ({
+                  x0: hit!.baseLeft - 0.5,
+                  y0: hit!.baseTop - 0.5,
+                  x1: hit!.baseLeft + hit!.baseWidth + 0.5,
+                  y1: hit!.baseTop + hit!.baseHeight + 0.5,
+                }))
             : [];
-          return {
-            pageIndex: i,
-            rect,
-            removeTextOrigins: origins,
-            removeTextRects: pageText
-              ? selected
-                  .map((index) => pageText.hits.find((hit) => hit.index === index))
-                  .filter(Boolean)
-                  .map((hit) => {
-                    const x0 = hit!.originX;
-                    const y0 = hit!.originY - hit!.originHeight * 0.35;
-                    return {
-                      x0: x0 - 1,
-                      y0,
-                      x1: x0 + Math.max(hit!.originWidth, 2) + 1,
-                      y1: y0 + hit!.originHeight * 1.3,
-                    };
-                  })
-              : [],
-          };
+          return { pageIndex: i, rect, removeTextAreas: areas };
         })
         .filter(Boolean) as {
         pageIndex: number;
         rect: CropRectNorm;
-        removeTextOrigins: { x: number; y: number }[];
-        removeTextRects: { x0: number; y0: number; x1: number; y1: number }[];
+        removeTextAreas: { x0: number; y0: number; x1: number; y1: number }[];
       }[];
 
       const result = await cropPDF(file, plans, { flatten, dpi, wipeCroppedText: hideCroppedText });
@@ -619,6 +688,11 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
       setResultInfo({ url, name: `${base}_cropped.pdf`, size: blob.size });
       setResultSignature(planSignature);
       setTargetPage(null);
+      setEditStats({
+        glyphs: result.textRunsRemoved,
+        leftBehind: result.textLeftBehind,
+        verified: result.verified,
+      });
       confetti({ particleCount: 90, spread: 70, origin: { y: 0.65 } });
     } catch (err) {
       console.error(err);
@@ -891,7 +965,9 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
           >
             <div className="flex items-center justify-between text-[11px] font-mono">
               <span className={muted}>Selected on this page</span>
-              <span className="text-rose-500 font-bold">{selectedIndices.length} runs</span>
+              <span className="text-rose-500 font-bold">
+                {selectedIndices.length} text {selectedIndices.length === 1 ? 'piece' : 'pieces'}
+              </span>
             </div>
             <div className="flex items-center justify-between text-[11px] font-mono">
               <span className={muted}>Selected in document</span>
@@ -1180,6 +1256,38 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
                   theme={theme}
                   className="animate-fade-in"
                 />
+                {editStats && (
+                  <div
+                    className={`rounded-xl border px-4 py-2.5 text-[11px] flex items-start gap-2 ${
+                      editStats.verified
+                        ? dark
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                          : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                        : dark
+                        ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+                        : 'border-amber-200 bg-amber-50 text-amber-800'
+                    }`}
+                  >
+                    {editStats.verified ? (
+                      <Check className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                    )}
+                    <span>
+                      {editStats.verified ? (
+                        <>
+                          Verified: {editStats.glyphs} character{editStats.glyphs === 1 ? '' : 's'} deleted from the
+                          file — 0 remain in the removed areas. Nothing is left to copy or search.
+                        </>
+                      ) : (
+                        <>
+                          {editStats.glyphs} characters deleted, but {editStats.leftBehind} could not be removed
+                          (unusual font encoding). Turn on “Flatten to an image” to guarantee a clean output.
+                        </>
+                      )}
+                    </span>
+                  </div>
+                )}
                 {resultStale && (
                   <div
                     className={`rounded-xl border px-4 py-2.5 text-[11px] font-mono ${
@@ -1336,10 +1444,10 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
                                   : 'hover:bg-amber-400/25 ring-1 ring-transparent hover:ring-amber-400/60'
                               }`}
                               style={{
-                                left: hit.baseLeft * renderScale,
-                                top: hit.baseTop * renderScale,
-                                width: hit.baseWidth * renderScale,
-                                height: hit.baseHeight * renderScale,
+                                left: hit.px.left,
+                                top: hit.px.top,
+                                width: Math.max(2, hit.px.right - hit.px.left),
+                                height: Math.max(2, hit.px.bottom - hit.px.top),
                                 lineHeight: 0,
                               }}
                             >
@@ -1491,12 +1599,12 @@ export function PdfCropTool({ theme }: PdfCropToolProps) {
                         }`}
                         title={hit.str}
                       >
-                        {hit.str.trim().slice(0, 40) || '·'}
+                        {hit.str.slice(0, 40) || 'text block'}
                       </button>
                     );
                   })}
                   {pageHits.length > 240 && (
-                    <span className={`text-[11px] ${muted}`}>+{pageHits.length - 240} more runs…</span>
+                    <span className={`text-[11px] ${muted}`}>+{pageHits.length - 240} more…</span>
                   )}
                 </div>
               </div>
